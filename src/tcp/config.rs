@@ -1,3 +1,4 @@
+#[derive(Clone)]
 pub enum ConnectionConfig {
     Plain {
         address: String,
