@@ -170,6 +170,9 @@ class CfgFunctions {
 			class convert_to_hellanmaa {
 				file = "\armatak\armatak\addons\main\functions\map\fn_convert_to_hellanmaa.sqf";
 			};
+			class convert_to_map_area {
+				file = "\armatak\armatak\addons\main\functions\map\fn_convert_to_map_area.sqf";
+			};
 		};
 	};
 };
