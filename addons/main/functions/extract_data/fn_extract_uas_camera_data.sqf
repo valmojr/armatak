@@ -43,9 +43,7 @@ if (_cameraDir isEqualTo [] && {_cameraMode isNotEqualTo "fpv"}) then {
     };
 
     {
-        if !(_x in _candidateTurrets) then {
-            _candidateTurrets pushBack _x;
-        };
+        _candidateTurrets pushBackUnique _x;
     } forEach (allTurrets _drone);
 
     {
