@@ -1,6 +1,7 @@
 use arma_rs::{arma, Extension, Group};
 use rustls::crypto::aws_lc_rs;
 mod mdns;
+mod r2t_probe;
 mod structs;
 mod tcp;
 mod tests;
@@ -45,6 +46,11 @@ pub fn init() -> Extension {
             "uas",
             Group::new()
                 .command("start_endpoint", uas::start_endpoint)
+                .command("list_render_textures", r2t_probe::list_render_textures)
+                .command("capture_render_texture", r2t_probe::capture_render_texture)
+                .command("start_observation", uas::start_observation)
+                .command("send_observation", uas::send_observation)
+                .command("stop_observation", uas::stop_observation)
                 .command("stop_endpoint", uas::stop_endpoint)
                 .command("send_uas_telemetry", uas::send_uas_telemetry)
                 .command("send_uas_system", uas::send_uas_system),

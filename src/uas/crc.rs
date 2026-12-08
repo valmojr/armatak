@@ -15,7 +15,7 @@ fn crc_accumulate(byte: u8, crc: &mut u16) {
     *crc = (*crc >> 8) ^ ((tmp as u16) << 8) ^ ((tmp as u16) << 3) ^ ((tmp as u16) >> 4);
 }
 
-fn mavlink_crc(bytes: &[u8], crc_extra: u8) -> u16 {
+pub(crate) fn mavlink_crc(bytes: &[u8], crc_extra: u8) -> u16 {
     let mut crc = 0xFFFFu16;
     for byte in bytes {
         crc_accumulate(*byte, &mut crc);

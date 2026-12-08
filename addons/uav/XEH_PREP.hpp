@@ -4,3 +4,6 @@ PREP(updateMavlinkBroadcast);
 PREP(resolveVideoUri);
 PREP(handleMavlinkCallback);
 PREP(parseMavlinkCallbackData);
+PREP(startObservation);
+PREP(selectObservationSource);
+PREP(stopObservation);
