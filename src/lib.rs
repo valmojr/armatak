@@ -107,7 +107,8 @@ pub fn init() -> Extension {
                         .command("rectangle", tcp::draw::send_rectangle_cot)
                         .command("free", tcp::draw::send_freedraw_cot)
                         .command("vector", tcp::draw::send_vectordraw_cot)
-                        .command("route", tcp::draw::send_route_cot),
+                        .command("route", tcp::draw::send_route_cot)
+                        .command("tactical", tcp::draw::send_tactical_cot),
                 ),
         )
         .group(
