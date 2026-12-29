@@ -105,3 +105,48 @@ A blocking read on the game thread is therefore unsuitable for video.
 
 
 The Windows x64 release DLL and four HEMTT development PBOs built successfully. HEMTT handed off to Steam. The Arma 3 launcher opened, and no game mission was observed. The workspace-wide formatting and strict Clippy gates have outstanding baseline findings. Cargo LLVM coverage is pending on a host with the instrumentation tool installed.
+
+## KLV metadata, stage 1 (the building blocks)
+
+`src/klv` adds MISB ST 0601 metadata, carried in MPEG-TS as synchronous KLV (ST 1402). This section covers the building blocks and the synthetic experiment tool; the game feed is described in "KLV in the UAV feed" below.
+
+- `st0601.rs` encodes a UAS Datalink Local Set. The 16-byte UL key comes first, then BER lengths, then tag 2 (the timestamp). The tag 1 checksum comes last. Values outside their range are clamped. Lost values are written as the error value. The tags written are 2, 3, 4, 5, 6/90, 7/91, 10, 11, 13–25, 26–33 (offset corners, only while every corner is within 0.075° of the centre), 82–89 (full corners), 56, 59 and 65 (version 19). The HAE tags 75 and 78 are not sent (see below).
+- `mpegts.rs` muxes H.264 Annex B and KLV into one transport stream: video on PID 0x100, KLV on PID 0x101 with stream_type 0x15, and the PMT on 0x1000. It writes a PCR on the video PID. Each KLV unit is a PES with stream_id 0xFC and an ST 1402 AU cell, and it uses the same PTS as its video frame. The PMT holds the `KLVA` metadata_descriptor and a metadata_STD_descriptor.
+  - Limitation: the PCR goes only in the first packet of each frame, so below 10 fps, or in the 400 ms keepalive, the PCR interval is over the 100 ms of ISO/IEC 13818-1.
+- `srt.rs` is a minimal SRT caller (HSv5 with a stream id, live mode, ACK/ACKACK, NAK retransmission, keepalive and shutdown) used to publish the TS to MediaMTX. It needs no new crate.
+- UDP datagrams carry 6 TS packets (1128 bytes), which keeps them under 1200 bytes. SRT payloads are at most 1184 bytes.
+
+In the experiment tool the geometry treats the ground as a flat tangent plane around the target. The sensor angles come from the line of sight in the body frame. The frame centre and corners come from rays intersected with the ground, which is accurate enough for an orbit of a few kilometres.
+
+### Experiment tool
+
+The tool is an ignored test. It draws a 1024x576, 15 fps picture with a UTC clock and a frame counter, encodes it with ffmpeg (libx264), and writes KLV for a drone that circles a target:
+
+```sh
+ARMATAK_KLV_SRT=127.0.0.1:8890 ARMATAK_KLV_PATH=klvtest \
+ARMATAK_KLV_EUD=<eud-ip>:5600 ARMATAK_KLV_TARGET=39.9,25.1,100 \
+ARMATAK_KLV_SECONDS=60 \
+cargo test --lib klv::experiment::tests::klv_experiment -- --ignored --nocapture
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `ARMATAK_KLV_SRT` | MediaMTX SRT address; publishes as `publish:<path>` |
+| `ARMATAK_KLV_PATH` | MediaMTX path (default `klvtest`) |
+| `ARMATAK_KLV_UDP` | Optional plain UDP destination for the server |
+| `ARMATAK_KLV_EUD` | Optional UDP destination for an EUD, sent at the same time |
+| `ARMATAK_KLV_TARGET` | `lat,lon,ground_msl` of the orbit centre |
+| `ARMATAK_KLV_RADIUS`, `ARMATAK_KLV_HEIGHT` | Orbit radius and height above ground, in metres |
+| `ARMATAK_KLV_SECONDS` | Run time (default 60) |
+| `ARMATAK_KLV_RECORD`, `ARMATAK_KLV_EXPECT` | Write the TS that was sent, and a CSV of the expected values |
+| `ARMATAK_FFMPEG` | ffmpeg path, if it is not on `PATH` |
+
+`klv_roundtrip_own_mediamtx` starts a separate MediaMTX on free ports from `ARMATAK_TEST_MEDIAMTX`. It publishes for 10 s over SRT and reads back over SRT. It checks that the RTSP SDP announces `smpte336m`, that the readback holds stream_type 0x15 with `KLVA`, that the KLV bytes are identical, and that every KLV PTS inside the video range equals a video PTS. Set `ARMATAK_KLV_OUT` to keep its files.
+
+### Validation results (2026-12-28)
+
+- ffprobe on a 6 s recording shows `h264` 1024x576 and `klv` (`KLVA`, stream_type 0x15). All 90 KLV PTS are identical to the video PTS. The largest datagram is 1128 bytes.
+- Round trip through a separate MediaMTX: 150 frames were sent, with 6 SRT retransmissions. The SDP has `SMPTE336M/90000`. The readback had 118 KLV units, all byte-identical. 116 of 116 inside the video range shared a video PTS.
+- An independent ST 0601 decoder, with the checksum enforced, decoded all 90 offline packets and all 118 readback packets. Every field was within quantisation of the expected CSV. The unit tests also reproduce the worked examples from the standard.
+- Short check on the development server's `klvtest` path: 150 frames were published with no retransmissions. The SRT readback showed `h264` and `klv`/`KLVA`. All 55 video frames read back had a KLV unit with the same PTS.
+

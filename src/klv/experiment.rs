@@ -685,4 +685,261 @@ pub(crate) mod tests {
         assert!(report.max_datagram <= 1128);
     }
 
+    // -----------------------------------------------------------------------
+    // Round trip through a MediaMTX of our own
+    // -----------------------------------------------------------------------
+
+    #[derive(Default, Debug)]
+    pub(crate) struct Demuxed {
+        pub(crate) klv_stream_type: Option<u8>,
+        pub(crate) klva_descriptor: bool,
+        pub(crate) video_pts: Vec<u64>,
+        pub(crate) klv: Vec<(u64, Vec<u8>)>,
+    }
+
+    fn pes_pts(pes: &[u8]) -> Option<u64> {
+        if pes.len() < 14 || pes[7] & 0x80 == 0 {
+            return None;
+        }
+        let b = &pes[9..14];
+        Some(
+            ((u64::from(b[0]) >> 1) & 0x07) << 30
+                | u64::from(b[1]) << 22
+                | (u64::from(b[2]) >> 1) << 15
+                | u64::from(b[3]) << 7
+                | u64::from(b[4]) >> 1,
+        )
+    }
+
+    /// A small TS demuxer: PAT, PMT, H.264 PTS and synchronous KLV units.
+    pub(crate) fn demux(ts: &[u8]) -> Demuxed {
+        let mut out = Demuxed::default();
+        let mut pmt_pid = None;
+        let mut video_pid = None;
+        let mut klv_pid = None;
+        let mut buffers: HashMap<u16, Vec<u8>> = HashMap::new();
+        let finish = |pid: u16, pes: Vec<u8>, out: &mut Demuxed, video: Option<u16>, klv: Option<u16>| {
+            let Some(pts) = pes_pts(&pes) else { return };
+            if Some(pid) == video {
+                out.video_pts.push(pts);
+            } else if Some(pid) == klv {
+                let body = &pes[9 + pes[8] as usize..];
+                let mut p = body;
+                let mut unit = Vec::new();
+                while p.len() >= 5 {
+                    let len = u16::from_be_bytes([p[3], p[4]]) as usize;
+                    unit.extend_from_slice(&p[5..5 + len.min(p.len() - 5)]);
+                    p = &p[(5 + len).min(p.len())..];
+                }
+                out.klv.push((pts, unit));
+            }
+        };
+        for pkt in ts.chunks_exact(188) {
+            if pkt[0] != 0x47 {
+                continue;
+            }
+            let pid = (u16::from(pkt[1] & 0x1F) << 8) | u16::from(pkt[2]);
+            let pusi = pkt[1] & 0x40 != 0;
+            let payload = match (pkt[3] >> 4) & 3 {
+                1 => &pkt[4..],
+                3 => &pkt[(5 + pkt[4] as usize).min(188)..],
+                _ => continue,
+            };
+            if pid == 0 && pusi {
+                let s = &payload[1 + payload[0] as usize..];
+                pmt_pid = Some((u16::from(s[10] & 0x1F) << 8) | u16::from(s[11]));
+                continue;
+            }
+            if Some(pid) == pmt_pid && pusi {
+                let s = &payload[1 + payload[0] as usize..];
+                let len = ((usize::from(s[1] & 0x0F)) << 8 | usize::from(s[2])) + 3;
+                let pil = ((usize::from(s[10] & 0x0F)) << 8) | usize::from(s[11]);
+                let mut p = 12 + pil;
+                while p + 5 <= len - 4 {
+                    let st = s[p];
+                    let epid = (u16::from(s[p + 1] & 0x1F) << 8) | u16::from(s[p + 2]);
+                    let il = ((usize::from(s[p + 3] & 0x0F)) << 8) | usize::from(s[p + 4]);
+                    let info = &s[p + 5..p + 5 + il];
+                    match st {
+                        0x1B => video_pid = Some(epid),
+                        0x15 => {
+                            klv_pid = Some(epid);
+                            out.klv_stream_type = Some(st);
+                            out.klva_descriptor = info.windows(4).any(|w| w == b"KLVA");
+                        }
+                        _ => {}
+                    }
+                    p += 5 + il;
+                }
+                continue;
+            }
+            if Some(pid) == video_pid || Some(pid) == klv_pid {
+                if pusi {
+                    if let Some(prev) = buffers.remove(&pid) {
+                        finish(pid, prev, &mut out, video_pid, klv_pid);
+                    }
+                    buffers.insert(pid, payload.to_vec());
+                } else if let Some(b) = buffers.get_mut(&pid) {
+                    b.extend_from_slice(payload);
+                }
+            }
+        }
+        for (pid, b) in buffers {
+            finish(pid, b, &mut out, video_pid, klv_pid);
+        }
+        out
+    }
+
+    fn free_tcp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn free_udp_port() -> u16 {
+        UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn rtsp_describe(port: u16, path: &str) -> String {
+        use std::net::TcpStream;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "DESCRIBE rtsp://127.0.0.1:{port}/{path} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut text = String::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if text.contains("a=control") && text.matches("m=").count() >= 2 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        text
+    }
+
+    /// Publishes the experiment over SRT to a MediaMTX started here on free
+    /// ports, reads the path back over SRT with ffmpeg as raw bytes, and
+    /// over RTSP with a DESCRIBE. Needs `ARMATAK_TEST_MEDIAMTX` (the
+    /// executable) and ffmpeg. `ARMATAK_KLV_OUT` keeps the files.
+    #[test]
+    #[ignore]
+    fn klv_roundtrip_own_mediamtx() {
+        let exe = std::env::var("ARMATAK_TEST_MEDIAMTX").expect("ARMATAK_TEST_MEDIAMTX");
+        let dir = std::env::var("ARMATAK_KLV_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join(format!("armatak-klv-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rtsp = free_tcp_port();
+        let srt = free_udp_port();
+        let yml = dir.join("mediamtx-klv.yml");
+        std::fs::write(
+            &yml,
+            format!(
+                "logLevel: warn\nreadTimeout: 5s\nrtspTransports: [tcp]\nrtspAddress: 127.0.0.1:{rtsp}\nrtmp: false\nhls: false\nwebrtc: false\nmoq: false\nsrt: true\nsrtAddress: 127.0.0.1:{srt}\napi: false\npaths:\n  all_others:\n"
+            ),
+        )
+        .unwrap();
+        let mut server = Command::new(&exe)
+            .arg(&yml)
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("mediamtx");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", rtsp)).is_err() {
+            assert!(Instant::now() < deadline, "mediamtx did not start");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("own MediaMTX: rtsp 127.0.0.1:{rtsp}, srt 127.0.0.1:{srt}, dir {}", dir.display());
+
+        let sent_ts = dir.join("sent.ts");
+        let back_ts = dir.join("srt-readback.ts");
+        let outputs = Outputs {
+            srt: Some((format!("127.0.0.1:{srt}").parse().unwrap(), "publish:klvtest".into())),
+            record: Some(sent_ts.clone()),
+            expect_csv: Some(dir.join("expected.csv")),
+            ..Default::default()
+        };
+        let orbit = Orbit::default();
+        let publisher = std::thread::spawn(move || run(&orbit, 10.0, &outputs));
+
+        std::thread::sleep(Duration::from_secs(2));
+        let url = format!("srt://127.0.0.1:{srt}?streamid=read:klvtest&mode=caller&latency=120000");
+        let mut reader = Command::new(ffmpeg_program())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "data", "-i", &url, "-map", "0", "-c", "copy", "-f", "data"])
+            .arg(&back_ts)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("ffmpeg reader");
+        std::thread::sleep(Duration::from_secs(2));
+        let sdp = rtsp_describe(rtsp, "klvtest");
+        let report = publisher.join().unwrap().expect("publisher");
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = reader.kill();
+        let _ = reader.wait();
+        let _ = server.kill();
+        let _ = server.wait();
+
+        println!("publisher: {report:?}");
+        let sdp_media: Vec<&str> = sdp.lines().filter(|l| l.starts_with("m=") || l.starts_with("a=rtpmap")).collect();
+        println!("RTSP DESCRIBE media: {sdp_media:?}");
+        assert!(sdp.to_ascii_lowercase().contains("smpte336m"), "RTSP offers the KLV track");
+
+        let sent = demux(&std::fs::read(&sent_ts).unwrap());
+        let back = demux(&std::fs::read(&back_ts).unwrap());
+        println!(
+            "sent: {} video, {} KLV; read back over SRT: {} video, {} KLV, stream_type {:?}, KLVA {}",
+            sent.video_pts.len(),
+            sent.klv.len(),
+            back.video_pts.len(),
+            back.klv.len(),
+            back.klv_stream_type.map(|t| format!("0x{t:02X}")),
+            back.klva_descriptor
+        );
+        assert_eq!(sent.video_pts.len(), sent.klv.len());
+        assert!(sent.klv.iter().zip(&sent.video_pts).all(|((p, _), v)| p == v));
+        assert_eq!(back.klv_stream_type, Some(0x15));
+        assert!(back.klva_descriptor);
+        assert!(back.klv.len() >= 60, "at least 4 s of KLV came back");
+        // Every unit read back is byte-identical to one sent, in order.
+        let first = sent
+            .klv
+            .iter()
+            .position(|(_, k)| *k == back.klv[0].1)
+            .expect("first unit read back was sent");
+        for (i, (_, k)) in back.klv.iter().enumerate() {
+            assert_eq!(*k, sent.klv[first + i].1, "unit {i} identical");
+        }
+        // Each KLV unit shares its PTS with a video frame. The reader's video
+        // starts at the first keyframe and its last frame may be cut when the
+        // reader stops, so only units inside the video's PTS range count.
+        let video: std::collections::HashSet<u64> = back.video_pts.iter().copied().collect();
+        let (lo, hi) = (
+            *back.video_pts.iter().min().unwrap(),
+            *back.video_pts.iter().max().unwrap(),
+        );
+        let inside: Vec<u64> = back
+            .klv
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| (lo..=hi).contains(p))
+            .collect();
+        let matched = inside.iter().filter(|p| video.contains(p)).count();
+        println!(
+            "read back: {matched} of {} KLV PTS inside the video range equal a video PTS ({} outside it, at the edges)",
+            inside.len(),
+            back.klv.len() - inside.len()
+        );
+        assert_eq!(matched, inside.len());
+        assert!(inside.len() >= 60);
+    }
 }
