@@ -813,6 +813,54 @@ fn resample(frame: &Frame, ow: usize, oh: usize, out: &mut Vec<u8>) {
     }
 }
 
+// ------------------------------------------------------------------ encoder
+
+/// `host:port` of an RTSP URL (no credentials), with the scheme default port.
+fn rtsp_target(url: &str) -> Option<(String, u16)> {
+    let lower = url.to_ascii_lowercase();
+    let (rest, default) = if lower.starts_with("rtsps://") {
+        (&url[8..], 322)
+    } else if lower.starts_with("rtsp://") {
+        (&url[7..], 554)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (host, tail) = v6.split_once(']')?;
+        (host, tail.strip_prefix(':'))
+    } else {
+        match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    let port = match port {
+        Some(p) => p.parse().ok()?,
+        None => default,
+    };
+    (!host.is_empty()).then(|| (host.to_string(), port))
+}
+
+/// Opens and closes a TCP connection to the RTSP server within `timeout` per
+/// address. Runs on the encoder thread, never on the game thread.
+fn probe_tcp(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve failed: {e}"))?
+        .collect();
+    let mut last = "no address".to_string();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
@@ -1076,4 +1124,19 @@ mod tests {
         assert_eq!(delivery_fps(&old, now), 0.0);
     }
 
+    #[test]
+    fn rtsp_target_extracts_host_and_port() {
+        assert_eq!(
+            rtsp_target("rtsp://u:p@127.0.0.1:8554/uas1"),
+            Some(("127.0.0.1".into(), 8554))
+        );
+        assert_eq!(rtsp_target("rtsp://host/x"), Some(("host".into(), 554)));
+        assert_eq!(rtsps_default(), Some(("h".into(), 322)));
+        assert_eq!(rtsp_target("rtsp://[::1]:9/x"), Some(("::1".into(), 9)));
+        assert_eq!(rtsp_target("rtsp://host:bad/x"), None);
+    }
+
+    fn rtsps_default() -> Option<(String, u16)> {
+        rtsp_target("rtsps://h/x")
+    }
 }
