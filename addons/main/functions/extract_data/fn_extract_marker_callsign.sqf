@@ -5,7 +5,8 @@
 params["_unit"];
 
 private _callsign = "";
-private _displayName = localize (getText (configOf _unit >> "displayName"));
+private _rawDisplayName = getText (configOf _unit >> "displayName");
+private _displayName = if (_rawDisplayName select [0, 1] isEqualTo "$") then { localize _rawDisplayName } else { _rawDisplayName };
 private _markerCallsignOverride = _unit getVariable ["armatak_attribute_marker_callsign", ""];
 
 if (_markerCallsignOverride isNotEqualTo "") exitWith {
