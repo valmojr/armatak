@@ -129,6 +129,150 @@ impl SrtCaller {
         })
     }
 
+    pub(crate) fn stats(&self) -> SrtStats {
+        self.stats
+    }
+
+    /// Time since the peer last sent anything (ACKs arrive every 10 ms
+    /// while data flows, keepalives every second when idle).
+    pub(crate) fn silent_for(&self) -> Duration {
+        self.last_heard.elapsed()
+    }
+
+    /// Sends one message (at most `MAX_PAYLOAD` bytes) as one data packet.
+    pub(crate) fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "SRT peer closed"));
+        }
+        if payload.len() > MAX_PAYLOAD {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "SRT payload too large"));
+        }
+        self.poll()?;
+        let seq = self.next_seq;
+        self.next_seq = (self.next_seq + 1) & 0x7FFF_FFFF;
+        let msg = self.next_msg;
+        self.next_msg = (self.next_msg % 0x03FF_FFFF) + 1;
+        let mut pkt = Vec::with_capacity(16 + payload.len());
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        // PP = 11 (solo message), O = 0, KK = 00, R = 0, message number.
+        pkt.extend_from_slice(&((0b11 << 30) | msg).to_be_bytes());
+        pkt.extend_from_slice(&self.timestamp().to_be_bytes());
+        pkt.extend_from_slice(&self.peer_id.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        self.send_raw(&pkt)?;
+        self.stats.sent += 1;
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((seq, pkt));
+        Ok(())
+    }
+
+    /// Handles control packets from the peer; also sends a keepalive when idle.
+    pub(crate) fn poll(&mut self) -> io::Result<()> {
+        let mut buf = [0u8; 1500];
+        loop {
+            match self.socket.recv(&mut buf) {
+                Ok(n) if n >= 16 && buf[0] & 0x80 != 0 => {
+                    self.last_heard = Instant::now();
+                    self.on_control(&buf[..n])?
+                }
+                Ok(_) => self.last_heard = Instant::now(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // An ICMP port-unreachable shows up as a reset on Windows.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    self.closed = true;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.closed {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "SRT peer closed"));
+        }
+        if self.last_send.elapsed() > Duration::from_secs(1) {
+            self.control(CTRL_KEEPALIVE, 0, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Sends a shutdown to the peer.
+    pub(crate) fn close(mut self) {
+        let _ = self.control(CTRL_SHUTDOWN, 0, &[0, 0, 0, 0]);
+    }
+
+    fn on_control(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let kind = u16::from_be_bytes([pkt[0] & 0x7F, pkt[1]]);
+        let type_specific = be32(pkt, 4);
+        match kind {
+            CTRL_ACK => {
+                self.stats.acks += 1;
+                if type_specific != 0 {
+                    self.control(CTRL_ACKACK, type_specific, &[0, 0, 0, 0])?;
+                }
+            }
+            CTRL_NAK => {
+                self.stats.naks += 1;
+                let words: Vec<u32> = pkt[16..].chunks_exact(4).map(|w| be32(w, 0)).collect();
+                let mut i = 0;
+                while i < words.len() {
+                    let (from, to) = if words[i] & 0x8000_0000 != 0 && i + 1 < words.len() {
+                        i += 2;
+                        (words[i - 2] & 0x7FFF_FFFF, words[i - 1] & 0x7FFF_FFFF)
+                    } else {
+                        i += 1;
+                        (words[i - 1] & 0x7FFF_FFFF, words[i - 1] & 0x7FFF_FFFF)
+                    };
+                    self.retransmit(from, to)?;
+                }
+            }
+            CTRL_KEEPALIVE => self.control(CTRL_KEEPALIVE, 0, &[])?,
+            CTRL_SHUTDOWN => self.closed = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn retransmit(&mut self, from: u32, to: u32) -> io::Result<()> {
+        let span = to.wrapping_sub(from) & 0x7FFF_FFFF;
+        if span as usize > HISTORY {
+            return Ok(());
+        }
+        let packets: Vec<Vec<u8>> = self
+            .history
+            .iter()
+            .filter(|(seq, _)| (seq.wrapping_sub(from) & 0x7FFF_FFFF) <= span)
+            .map(|(_, p)| {
+                let mut p = p.clone();
+                p[4] |= 0b0000_0100; // R: retransmitted
+                p
+            })
+            .collect();
+        for p in packets {
+            self.send_raw(&p)?;
+            self.stats.retransmitted += 1;
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, kind: u16, type_specific: u32, cif: &[u8]) -> io::Result<()> {
+        let pkt = control_packet(kind, type_specific, self.timestamp(), self.peer_id, cif);
+        self.send_raw(&pkt)
+    }
+
+    fn send_raw(&mut self, pkt: &[u8]) -> io::Result<()> {
+        loop {
+            match self.socket.send(pkt) {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.last_send = Instant::now();
+        Ok(())
+    }
 
     fn timestamp(&self) -> u32 {
         self.start.elapsed().as_micros() as u32
@@ -218,3 +362,106 @@ fn random_u32() -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake listener that answers the handshake like an SRT 1.4 listener and
+    /// records the data and control packets it receives.
+    #[test]
+    fn handshake_data_nak_and_shutdown_against_fake_listener() {
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            // Induction.
+            let (n, from) = listener.recv_from(&mut buf).unwrap();
+            let cif = &buf[16..n];
+            assert_eq!(be32(cif, 0), 4);
+            assert_eq!(be32(cif, 20), HS_INDUCTION);
+            let caller_id = be32(cif, 24);
+            let mut reply = cif.to_vec();
+            reply[0..4].copy_from_slice(&5u32.to_be_bytes());
+            reply[6..8].copy_from_slice(&0x4A17u16.to_be_bytes());
+            reply[28..32].copy_from_slice(&0xC00C1Eu32.to_be_bytes());
+            listener
+                .send_to(&control_packet(CTRL_HANDSHAKE, 0, 0, caller_id, &reply), from)
+                .unwrap();
+            // Conclusion.
+            let (n, _) = listener.recv_from(&mut buf).unwrap();
+            let cif = buf[16..n].to_vec();
+            assert_eq!(be32(&cif, 0), 5);
+            assert_eq!(be32(&cif, 20), HS_CONCLUSION);
+            assert_eq!(be32(&cif, 28), 0xC00C1E);
+            assert_eq!(be32(&cif, 12), MSS);
+            // HSREQ: type 1, 3 words, flags, latencies.
+            assert_eq!(&cif[48..52], &[0, 1, 0, 3]);
+            assert_eq!(be32(&cif, 56), SRT_FLAGS);
+            // SID: "publish:klvtest" in byte-swapped words.
+            assert_eq!(&cif[64..66], &[0, 5]);
+            let words = u16::from_be_bytes([cif[66], cif[67]]) as usize;
+            let mut sid = Vec::new();
+            for w in cif[68..68 + 4 * words].chunks(4) {
+                sid.extend_from_slice(&[w[3], w[2], w[1], w[0]]);
+            }
+            assert_eq!(String::from_utf8_lossy(&sid).trim_end_matches('\0'), "publish:klvtest");
+            let mut reply = cif.clone();
+            reply[24..28].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+            listener
+                .send_to(&control_packet(CTRL_HANDSHAKE, 0, 0, caller_id, &reply), from)
+                .unwrap();
+            // Two data packets, then NAK the first and expect a retransmission.
+            let mut seqs = Vec::new();
+            for _ in 0..2 {
+                let (n, _) = listener.recv_from(&mut buf).unwrap();
+                assert_eq!(buf[0] & 0x80, 0);
+                assert_eq!(be32(&buf, 12), 0x1234_5678);
+                assert_eq!(buf[4] >> 6, 0b11);
+                assert_eq!(n, 16 + 1128);
+                seqs.push(be32(&buf, 0));
+            }
+            assert_eq!(seqs[1], seqs[0] + 1);
+            let nak = control_packet(CTRL_NAK, 0, 0, caller_id, &seqs[0].to_be_bytes());
+            listener.send_to(&nak, from).unwrap();
+            let ack = control_packet(CTRL_ACK, 7, 0, caller_id, &[0; 28]);
+            listener.send_to(&ack, from).unwrap();
+            let mut got_rexmit = false;
+            let mut got_ackack = false;
+            let mut got_shutdown = false;
+            while !(got_rexmit && got_ackack && got_shutdown) {
+                let (n, _) = listener.recv_from(&mut buf).unwrap();
+                if buf[0] & 0x80 == 0 {
+                    if be32(&buf, 0) == seqs[0] {
+                        assert_eq!(buf[4] & 0b100, 0b100, "R flag");
+                        got_rexmit = true;
+                    }
+                } else {
+                    match u16::from_be_bytes([buf[0] & 0x7F, buf[1]]) {
+                        CTRL_ACKACK => {
+                            assert_eq!(be32(&buf, 4), 7);
+                            got_ackack = true;
+                        }
+                        CTRL_SHUTDOWN => got_shutdown = true,
+                        _ => {}
+                    }
+                }
+                assert!(n >= 16);
+            }
+        });
+
+        let mut caller =
+            SrtCaller::connect(addr, "publish:klvtest", 120, Duration::from_secs(3)).unwrap();
+        caller.send(&[0x47; 1128]).unwrap();
+        caller.send(&[0x47; 1128]).unwrap();
+        assert!(caller.send(&[0x47; MAX_PAYLOAD + 1]).is_err());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while caller.stats().retransmitted == 0 || caller.stats().acks == 0 {
+            caller.poll().unwrap();
+            assert!(Instant::now() < deadline, "NAK and ACK handled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        caller.close();
+        server.join().unwrap();
+    }
+}
