@@ -167,6 +167,27 @@ fn unknown_fields_use_the_spec_values() {
     }
 }
 
+/// A camera looking above the horizon: the image position is INT32_MIN.
+#[test]
+fn fov_status_without_ground_intersection() {
+    let frames = broadcast(
+        238,
+        &format!(
+            "{}{}",
+            base(39.9, 25.24, 1204.0, 239.0, 45.0, 0.0, [0.0, 0.0, 45.0]),
+            r#",[1024,576,15],["",10,45,0,60,34,0,0,0,0],[]"#
+        ),
+    );
+    let fov = one(&frames, 271, 100);
+    assert_eq!(
+        (fov.i32(16), fov.i32(20), fov.i32(24)),
+        (i32::MIN, i32::MIN, i32::MIN)
+    );
+    assert_eq!(fov.u8(53), 1, "stream_id extension");
+    let info = one(&frames, 269, 100);
+    assert_eq!(info.u16(215), 3400, "vfov extension, cdeg");
+}
+
 /// AUTOPILOT_VERSION carries the same identity, now at the wire offsets:
 /// uid after capabilities, uid2 after the 60 base bytes.
 #[test]

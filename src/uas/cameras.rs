@@ -41,8 +41,9 @@ pub(crate) struct CameraView {
     pub roll_deg: f32,
     pub hfov_deg: f32,
     pub vfov_deg: f32,
-    /// Where the camera looks: lat, lon, MSL metres.
-    pub image: (f64, f64, f32),
+    /// Where the camera looks: lat, lon, MSL metres; `None` when the view
+    /// axis does not meet the ground.
+    pub image: Option<(f64, f64, f32)>,
 }
 
 /// Where the cameras are and how they are published.
@@ -62,7 +63,7 @@ fn view(
     fallback_uri: &str,
     gimbal_device: u8,
     block: &CameraViewBlock,
-    flat_image: impl Fn(f32, f32) -> (f64, f64, f32),
+    flat_image: impl Fn(f32, f32) -> Option<(f64, f64, f32)>,
 ) -> CameraView {
     CameraView {
         component,
@@ -80,7 +81,7 @@ fn view(
         vfov_deg: block.vfov_deg,
         image: block
             .centre
-            .unwrap_or_else(|| flat_image(block.pitch_deg, block.yaw_deg)),
+            .or_else(|| flat_image(block.pitch_deg, block.yaw_deg)),
     }
 }
 
@@ -222,9 +223,7 @@ impl CameraSet {
             self.position.0,
             self.position.1,
             self.position.2,
-            v.image.0,
-            v.image.1,
-            v.image.2,
+            v.image,
             v.roll_deg,
             v.pitch_deg,
             v.yaw_deg,
@@ -277,7 +276,8 @@ pub(crate) fn normalize_signed_deg(value: f32) -> f32 {
     }
 }
 
-/// Where a camera at that pitch and yaw meets flat ground `rel_alt_m` below.
+/// Where a camera at that pitch and yaw meets flat ground `rel_alt_m` below;
+/// `None` when the view axis does not point down.
 pub(crate) fn flat_image_point(
     lat_deg: f64,
     lon_deg: f64,
@@ -285,11 +285,13 @@ pub(crate) fn flat_image_point(
     rel_alt_m: f32,
     pitch_deg: f32,
     yaw_deg: f32,
-) -> (f64, f64, f32) {
+) -> Option<(f64, f64, f32)> {
     let pitch_rad = pitch_deg.to_radians();
-    let vertical = (-pitch_rad.sin()).max(0.01);
-    let slant_m = (rel_alt_m.max(1.0) / vertical).clamp(1.0, 15_000.0);
-    let ground_m = slant_m * pitch_rad.cos().abs();
+    let vertical = -pitch_rad.sin();
+    if vertical <= 1e-4 {
+        return None;
+    }
+    let ground_m = rel_alt_m.max(0.0) * pitch_rad.cos().abs() / vertical;
     let yaw_rad = yaw_deg.to_radians();
     let north_m = ground_m * yaw_rad.cos();
     let east_m = ground_m * yaw_rad.sin();
@@ -297,11 +299,11 @@ pub(crate) fn flat_image_point(
     let meters_per_degree_lat = 111_320.0;
     let meters_per_degree_lon = (111_320.0 * lat_rad.cos().abs()).max(1.0);
 
-    (
+    Some((
         lat_deg + north_m as f64 / meters_per_degree_lat,
         lon_deg + east_m as f64 / meters_per_degree_lon,
         alt_msl_m - rel_alt_m,
-    )
+    ))
 }
 
 #[cfg(test)]

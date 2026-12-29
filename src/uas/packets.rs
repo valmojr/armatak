@@ -551,9 +551,7 @@ pub(crate) fn camera_fov_status_packet_for_component(
     lat_camera_deg: f64,
     lon_camera_deg: f64,
     alt_camera_msl_m: f32,
-    lat_image_deg: f64,
-    lon_image_deg: f64,
-    alt_image_msl_m: f32,
+    image: Option<(f64, f64, f32)>,
     roll_deg: f32,
     pitch_deg: f32,
     yaw_deg: f32,
@@ -561,20 +559,31 @@ pub(crate) fn camera_fov_status_packet_for_component(
     vfov_deg: f32,
 ) -> Vec<u8> {
     let q = attitude_quaternion(roll_deg, pitch_deg, yaw_deg);
-    let mut msg = Vec::with_capacity(53);
+    let mut msg = Vec::with_capacity(54);
     msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&((lat_camera_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((lon_camera_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((alt_camera_msl_m * 1000.0).round() as i32).to_le_bytes());
-    msg.extend_from_slice(&((lat_image_deg * 1e7).round() as i32).to_le_bytes());
-    msg.extend_from_slice(&((lon_image_deg * 1e7).round() as i32).to_le_bytes());
-    msg.extend_from_slice(&((alt_image_msl_m * 1000.0).round() as i32).to_le_bytes());
+    // INT32_MIN: the view axis does not meet the ground.
+    let (lat_image, lon_image, alt_image) = match image {
+        Some((lat, lon, alt)) => (
+            (lat * 1e7).round() as i32,
+            (lon * 1e7).round() as i32,
+            (alt * 1000.0).round() as i32,
+        ),
+        None => (i32::MIN, i32::MIN, i32::MIN),
+    };
+    msg.extend_from_slice(&lat_image.to_le_bytes());
+    msg.extend_from_slice(&lon_image.to_le_bytes());
+    msg.extend_from_slice(&alt_image.to_le_bytes());
     for value in q {
         msg.extend_from_slice(&value.to_le_bytes());
     }
     msg.extend_from_slice(&hfov_deg.to_le_bytes());
     msg.extend_from_slice(&vfov_deg.to_le_bytes());
+    // camera_device_id 0, stream_id: the one stream of this component.
     msg.push(0);
+    msg.push(super::cameras::STREAM_ID);
 
     build_v2_packet(system_id, component_id, 271, &msg, 22)
 }
