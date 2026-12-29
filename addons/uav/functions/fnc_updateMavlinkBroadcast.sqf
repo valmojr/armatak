@@ -54,8 +54,11 @@ private _videoUri = [_uav] call FUNC(resolveVideoUri);
 private _dir = vectorDir _uav;
 private _up = vectorUp _uav;
 private _yaw = getDir _uav;
+// ZYX angles from the body axes: pitch in -90..90 from the nose, roll in
+// -180..180 (right wing down positive), also when inverted.
 private _pitch = asin (((_dir select 2) max -1) min 1);
-private _roll = asin (((_up select 0) max -1) min 1);
+private _right = _dir vectorCrossProduct _up;
+private _roll = (-(_right select 2)) atan2 (_up select 2);
 private _uavType = if (_uav isKindOf "Plane") then {1} else {[2, 3] select (_uav isKindOf "Helicopter")};
 private _armed = _uav getVariable ["armatak_uas_armed", isEngineOn _uav];
 if !(isEngineOn _uav) then {
