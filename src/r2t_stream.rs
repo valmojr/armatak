@@ -3688,3 +3688,264 @@ mod job_tests {
         println!("JOB_TEST in_job=true");
     }
 }
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn fast_shared(url: String) -> Arc<Shared> {
+        let mut sh = Shared::new("net".into(), 15, Mode::Publish, url);
+        sh.timings = Timings {
+            write_stall: Duration::from_millis(1000),
+            mux_stall: Duration::from_millis(2500),
+            probe: Duration::from_millis(300),
+            backoff_base: Duration::from_millis(300),
+            backoff_max: Duration::from_millis(1000),
+            delivery_recent: Duration::from_millis(1500),
+            keepalive: Duration::from_millis(400),
+            pause_hold: PAUSE_HOLD,
+        };
+        sh.stall_ms.store(600_000, Ordering::Relaxed);
+        Arc::new(sh)
+    }
+
+    fn start_encoder(sh: &Arc<Shared>) -> std::thread::JoinHandle<()> {
+        let sh = Arc::clone(sh);
+        std::thread::spawn(move || encoder_loop(sh))
+    }
+
+    /// Feeds gray frames at 15 fps, as ticks would.
+    fn feed(sh: &Shared, value: u8, secs: f64) {
+        let start = Instant::now();
+        let mut id = 0;
+        while start.elapsed().as_secs_f64() < secs {
+            id += 1;
+            lock(&sh.status).last_tick = Some(Instant::now());
+            sh.mailbox.put(Frame {
+                width: 320,
+                height: 240,
+                layout: Layout::Bgra,
+                frame_id: id,
+                data: [value, value, value, 255].repeat(320 * 240),
+                meta: None,
+            });
+            std::thread::sleep(Duration::from_millis(66));
+        }
+    }
+
+    /// Ticks keep coming but no new frame: a frozen texture.
+    fn freeze(sh: &Shared, secs: f64) {
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < secs {
+            lock(&sh.status).last_tick = Some(Instant::now());
+            std::thread::sleep(Duration::from_millis(66));
+        }
+    }
+
+    /// Stops the encoder and returns how long it took.
+    fn stop(sh: &Shared, enc: std::thread::JoinHandle<()>) -> Duration {
+        let start = Instant::now();
+        sh.stop.store(true, Ordering::Relaxed);
+        sh.mailbox.close();
+        sh.kill_child();
+        enc.join().unwrap();
+        start.elapsed()
+    }
+
+    fn field<'a>(status: &'a str, key: &str) -> &'a str {
+        status
+            .split(' ')
+            .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+            .unwrap_or("")
+    }
+
+    fn ffmpeg_available() -> bool {
+        Command::new(ffmpeg_program())
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn closed_port_is_reported_without_starting_ffmpeg() {
+        let port = free_port();
+        let sh = fast_shared(format!("rtsp://127.0.0.1:{port}/closed"));
+        let enc = start_encoder(&sh);
+        feed(&sh, 128, 1.5);
+        let st = sh.render();
+        assert_eq!(field(&st, "state"), "unreachable", "{st}");
+        assert_eq!(field(&st, "ffmpeg_starts"), "0", "{st}");
+        assert_eq!(field(&st, "fps_real"), "0.00", "{st}");
+        assert!(
+            st.contains(&format!("RTSP server unreachable at 127.0.0.1:{port}")),
+            "{st}"
+        );
+        assert!(stop(&sh, enc) < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn silent_server_is_detected_retried_and_does_not_block_stop() {
+        if !ffmpeg_available() {
+            eprintln!("ffmpeg not found; skipped");
+            return;
+        }
+        // Accepts TCP and never answers RTSP.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        let sh = fast_shared(format!("rtsp://127.0.0.1:{port}/silent"));
+        let enc = start_encoder(&sh);
+        let mut seen_running = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(9) {
+            feed(&sh, 128, 0.5);
+            seen_running |= field(&sh.render(), "state") == "running";
+        }
+        let st = sh.render();
+        println!("SILENT status: {st}");
+        assert!(!seen_running, "{st}");
+        assert_eq!(field(&st, "delivered"), "0", "{st}");
+        assert_eq!(field(&st, "fps_real"), "0.00", "{st}");
+        let starts: u64 = field(&st, "ffmpeg_starts").parse().unwrap();
+        assert!(starts >= 2, "{st}");
+        assert!(
+            st.contains("no write progress") || st.contains("delivered no frames"),
+            "{st}"
+        );
+        let took = stop(&sh, enc);
+        println!("SILENT stop_ms={}", took.as_millis());
+        assert!(took < Duration::from_secs(3));
+        assert!(lock(&sh.child).is_none());
+    }
+
+    #[cfg(windows)]
+    struct NoEngine;
+
+    #[cfg(windows)]
+    impl Engine for NoEngine {
+        type Guard = ();
+        unsafe fn acquire(&self) -> Result<(), String> {
+            Err("no engine in this test".into())
+        }
+        unsafe fn find(
+            &self,
+            _name: &std::ffi::CStr,
+        ) -> Result<Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32)>, String> {
+            Err("no engine in this test".into())
+        }
+    }
+
+    /// Four sessions whose servers drop every packet: two block in the SRT
+    /// handshake, two have ffmpeg running against a server that never
+    /// answers. Stopping them all waits once, at most `STOP_WAIT`, kills
+    /// every ffmpeg at once, and no ffmpeg starts afterwards. A start on the
+    /// same name and URL right after the stop runs on its own.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_sessions_on_dropping_servers_does_not_hold_the_frame() {
+        let drop_srt = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srt_port = drop_srt.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = format!("rtsp://127.0.0.1:{}/silent", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        let with_ffmpeg = ffmpeg_available();
+        let poke = |sh: &Shared| {
+            lock(&sh.status).last_tick = Some(Instant::now());
+            sh.mailbox.put(Frame {
+                width: 320,
+                height: 240,
+                layout: Layout::Bgra,
+                frame_id: 1,
+                data: vec![128; 320 * 240 * 4],
+                meta: None,
+            });
+        };
+        let start = |name: &str, klv: bool| {
+            let klv = klv.then(|| KlvConfig {
+                srt_port,
+                map: crate::klv::frame::tests::altis(),
+                labels: Labels {
+                    callsign: "UAV-1".into(),
+                    platform: "UAV".into(),
+                },
+            });
+            let url = if klv.is_some() {
+                format!("rtsp://127.0.0.1:{}/{name}", free_port())
+            } else {
+                silent.clone()
+            };
+            let s = Session::start_sized(name.into(), 15, Mode::Publish, url, Some((320, 240)), klv)
+                .unwrap();
+            poke(&s.shared);
+            s
+        };
+        let mut sessions = vec![start("drop0", true), start("drop1", true)];
+        if with_ffmpeg {
+            sessions.push(start("quiet0", false));
+            sessions.push(start("quiet1", false));
+        }
+        // Let the encoders reach the handshake and start ffmpeg.
+        for _ in 0..10 {
+            for s in &sessions {
+                poke(&s.shared);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let shared: Vec<Arc<Shared>> = sessions.iter().map(|s| Arc::clone(&s.shared)).collect();
+        let t = Instant::now();
+        let replies = stop_all(sessions, &NoEngine);
+        let took = t.elapsed();
+        println!("DROPPING stop of {} sessions: {} ms", shared.len(), took.as_millis());
+        assert!(took < STOP_WAIT + Duration::from_millis(250), "{took:?}");
+        assert!(replies.iter().all(|r| field(r, "state") == "stopped"), "{replies:?}");
+        assert!(shared.iter().all(|sh| lock(&sh.child).is_none()));
+        let starts: Vec<String> = shared.iter().map(|sh| field(&sh.render(), "ffmpeg_starts").to_string()).collect();
+
+        // Same name and URL again while the old encoders may still run.
+        let again = start("drop0", true);
+        poke(&again.shared);
+
+        // The old encoders end by themselves, without a new ffmpeg.
+        let up = Instant::now();
+        while shared.iter().any(|sh| Arc::strong_count(sh) > 1) {
+            assert!(up.elapsed() < Duration::from_secs(10), "an old encoder did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (sh, before) in shared.iter().zip(&starts) {
+            assert!(lock(&sh.child).is_none());
+            assert_eq!(field(&sh.render(), "ffmpeg_starts"), before);
+        }
+        // The new session went on alone: its own handshake failed and it
+        // fell back to video only.
+        while field(&again.shared.render(), "klv") != "rtsp_fallback" {
+            assert!(up.elapsed() < Duration::from_secs(10), "the new session did not run");
+            poke(&again.shared);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let t = Instant::now();
+        let reply = again.stop_with(&NoEngine);
+        assert!(t.elapsed() < STOP_WAIT + Duration::from_millis(250));
+        assert_eq!(field(&reply, "state"), "stopped");
+    }
+}
