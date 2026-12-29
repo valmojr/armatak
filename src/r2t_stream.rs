@@ -1712,6 +1712,144 @@ fn validate_start(name: &str, fps: u32, mode: Mode, url: &str) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(windows)]
+enum Step {
+    Locked,
+    Found(u32),
+    Missing,
+    Captured(capture::TickOut),
+    Failed(String),
+}
+
+/// Answer of `Session::poll`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Poll {
+    Due,
+    Skip,
+    Mirror,
+    WrongThread,
+}
+
+/// A running session. It owns D3D objects, so after `start` it is used only
+/// from the thread that started it (the game thread); other threads are
+/// refused before any engine call.
+#[cfg(windows)]
+pub(crate) struct Session {
+    shared: Arc<Shared>,
+    owner: std::thread::ThreadId,
+    name: std::ffi::CString,
+    cap: Option<capture::Capture>,
+    interval: Duration,
+    next_due: Option<Instant>,
+    encoder: Option<mpsc::Receiver<()>>,
+}
+
+// SAFETY: the D3D objects inside are used and released only on `owner`
+// (checked by `on_owner`); between calls the session only sits in a static.
+#[cfg(windows)]
+unsafe impl Send for Session {}
+
+#[cfg(windows)]
+impl Session {
+    /// Publish at the automatic size; tests only.
+    #[cfg(test)]
+    pub(crate) fn start(
+        name: String,
+        fps: u32,
+        mode: Mode,
+        url: String,
+    ) -> Result<Session, String> {
+        Self::start_sized(name, fps, mode, url, None, None)
+    }
+
+    /// `out_size`: exact published size, see `convert`.
+    pub(crate) fn start_sized(
+        name: String,
+        fps: u32,
+        mode: Mode,
+        url: String,
+        out_size: Option<(u32, u32)>,
+        klv: Option<KlvConfig>,
+    ) -> Result<Session, String> {
+        validate_start(&name, fps, mode, &url)?;
+        if let Some((w, h)) = out_size {
+            validate_out_size(w, h)?;
+        }
+        let cname = std::ffi::CString::new(name.as_str()).map_err(|_| "ERR_INVALID_NAME")?;
+        let mut sh = Shared::new(name, fps, mode, url);
+        sh.out_size = out_size;
+        sh.klv = klv;
+        let shared = Arc::new(sh);
+        let encoder = if mode == Mode::Publish {
+            Some(spawn_worker("armatak-r2t-encoder", &shared, encoder_loop)?)
+        } else {
+            None
+        };
+        log::info!(
+            "uas:r2t session start mode={} name={} fps={} out={} url={}",
+            mode.as_str(),
+            shared.name,
+            shared.fps,
+            out_size.map_or("auto".into(), |(w, h)| format!("{w}x{h}")),
+            shared.url_safe
+        );
+        Ok(Session {
+            shared,
+            owner: std::thread::current().id(),
+            name: cname,
+            cap: None,
+            interval: Duration::from_secs_f64(1.0 / fps as f64),
+            next_due: None,
+            encoder,
+        })
+    }
+
+    fn on_owner(&self) -> bool {
+        let ok = std::thread::current().id() == self.owner;
+        if !ok {
+            lock(&self.shared.status).foreign += 1;
+        }
+        ok
+    }
+
+
+    /// True when a capture is due at `now`; `early` lets a call that
+    /// follows a due answer in the same frame through.
+    fn is_due(&self, now: Instant, early: Duration) -> bool {
+        self.next_due.is_none_or(|due| now + early >= due)
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.next_due = Some(match self.next_due {
+            Some(due) if due + self.interval > now => due + self.interval,
+            _ => now + self.interval,
+        });
+    }
+
+    /// The rate check of `uas:r2t_cam_tick`: a mirror takes the tick (it
+    /// keeps its pause detection), a capture session says whether a capture
+    /// is due. Never touches the engine.
+    pub(crate) fn poll(&mut self) -> Poll {
+        if !self.on_owner() {
+            return Poll::WrongThread;
+        }
+        let now = Instant::now();
+        let mut s = lock(&self.shared.status);
+        s.calls += 1;
+        if self.shared.mirror {
+            s.last_tick = Some(now);
+            s.ticks += 1;
+            return Poll::Mirror;
+        }
+        if self.is_due(now, Duration::ZERO) {
+            Poll::Due
+        } else {
+            s.skipped += 1;
+            Poll::Skip
+        }
+    }
+}
+
 /// Kills ffmpeg without taking locks; for DLL detach.
 pub fn on_unload() {
     #[cfg(windows)]
