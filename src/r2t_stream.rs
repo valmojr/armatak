@@ -1085,6 +1085,74 @@ fn spawn_ffmpeg(
     })
 }
 
+/// Why a running ffmpeg should be replaced, if it should.
+fn link_problem(sh: &Shared, link: &Link, now: Instant) -> Option<String> {
+    let t = &sh.timings;
+    if let Some(e) = lock(&link.pipe.failed).clone() {
+        let code = lock(&sh.child)
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .map_or("still running".into(), |st| st.to_string());
+        return Some(format!("ffmpeg pipe closed: {e} (ffmpeg {code})"));
+    }
+    if let Some(Some(st)) = lock(&sh.child)
+        .as_mut()
+        .map(|c| c.try_wait().ok().flatten())
+    {
+        return Some(format!("ffmpeg exited: {st}"));
+    }
+    if let Some(since) = *lock(&link.pipe.busy_since) {
+        let stuck = now.duration_since(since);
+        if stuck > t.write_stall {
+            return Some(format!(
+                "no write progress to ffmpeg for {:.1} s: RTSP server unreachable, silent or stopped",
+                stuck.as_secs_f64()
+            ));
+        }
+    }
+    let last = lock(&sh.status)
+        .last_delivery
+        .filter(|d| *d >= link.started)
+        .unwrap_or(link.started);
+    let idle = now.duration_since(last);
+    let offering = now.duration_since(link.last_handoff) < Duration::from_secs(2);
+    if offering && idle > t.mux_stall {
+        return Some(format!(
+            "ffmpeg delivered no frames for {:.1} s: RTSP server unreachable, silent or stopped",
+            idle.as_secs_f64()
+        ));
+    }
+    None
+}
+
+/// Hands a converted frame, with the metadata of the frame it came from, to
+/// every mirror following this session. Runs on the encoder thread: the
+/// game thread pays nothing for a mirror.
+fn forward_to_mirrors(sh: &Shared, size: (u32, u32), out: &[u8], frame: &Frame) {
+    let mirrors = lock(&sh.mirrors).clone();
+    for m in mirrors {
+        if m.stopping() {
+            continue;
+        }
+        let copy = Frame {
+            width: size.0,
+            height: size.1,
+            layout: Layout::Bgra,
+            frame_id: frame.frame_id,
+            data: out.to_vec(),
+            meta: frame.meta.clone(),
+        };
+        let mut s = lock(&m.status);
+        s.read += 1;
+        s.new += 1;
+        s.src = Some((size.0, size.1, 87, 1));
+        drop(s);
+        if m.mailbox.put(copy) {
+            lock(&m.status).dropped += 1;
+        }
+    }
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
@@ -1362,5 +1430,36 @@ mod tests {
 
     fn rtsps_default() -> Option<(String, u16)> {
         rtsp_target("rtsps://h/x")
+    }
+}
+
+#[cfg(all(test, windows))]
+mod job_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::IsProcessInJob;
+
+    /// ffmpeg is placed in the kill-on-close job and killed by `kill_child`.
+    #[test]
+    #[ignore]
+    fn ffmpeg_runs_in_the_kill_on_close_job() {
+        let sh = Arc::new(Shared::new(
+            "job".into(),
+            15,
+            Mode::Publish,
+            "rtsp://127.0.0.1:8554/job".into(),
+        ));
+        let stdin = spawn_ffmpeg(&sh, 64, 64, None).expect("spawn");
+        assert_eq!(lock(&sh.status).last_error, None);
+        let handle = lock(&sh.child).as_ref().map(|c| c.as_raw_handle()).unwrap();
+        let mut in_job = windows::core::BOOL(0);
+        unsafe { IsProcessInJob(HANDLE(handle), Some(super::job::handle()), &mut in_job) }.unwrap();
+        assert!(in_job.as_bool());
+        drop(stdin);
+        sh.kill_child();
+        assert!(lock(&sh.child).is_none());
+        assert_eq!(lock(&sh.status).ffmpeg, "stopped");
+        println!("JOB_TEST in_job=true");
     }
 }
