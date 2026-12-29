@@ -4080,4 +4080,180 @@ mod net_tests {
             "w={bw} h={bh}"
         );
     }
+
+    /// Feeds `w`x`h` gray frames at 15 fps, as ticks would.
+    fn feed_sized(sh: &Shared, w: u32, h: u32, value: u8, secs: f64, id: &mut u32) {
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < secs {
+            *id += 1;
+            lock(&sh.status).last_tick = Some(Instant::now());
+            sh.mailbox.put(Frame {
+                width: w,
+                height: h,
+                layout: Layout::Bgra,
+                frame_id: *id,
+                data: [value, value, value, 255].repeat((w * h) as usize),
+                meta: None,
+            });
+            std::thread::sleep(Duration::from_millis(66));
+        }
+    }
+
+    /// One RTSP reader for `secs` of stream: (frames, wall seconds, clean
+    /// exit). ffmpeg does not reconnect, so a session closed by the server
+    /// ends it early.
+    fn read_for(url: &str, secs: u32, frame_bytes: usize) -> (usize, f64, bool) {
+        let start = Instant::now();
+        let out = Command::new(ffmpeg_program())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                url,
+                "-t",
+                &secs.to_string(),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg reader");
+        (
+            out.stdout.len() / frame_bytes,
+            start.elapsed().as_secs_f64(),
+            out.status.success() && out.stdout.len().is_multiple_of(frame_bytes),
+        )
+    }
+
+    /// Publisher at the mod's fixed 1024x576, real 1 s tick stall, MediaMTX
+    /// with a 3 s read timeout on a free port.
+    fn publish_rig(path: &str) -> (Child, Arc<Shared>, String) {
+        let exe = std::env::var("ARMATAK_TEST_MEDIAMTX").expect("ARMATAK_TEST_MEDIAMTX");
+        let port = free_port();
+        let url = format!("rtsp://127.0.0.1:{port}/{path}");
+        let dir = std::env::temp_dir().join(format!("armatak-mtx-{port}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = start_mediamtx(&exe, port, &dir);
+        std::thread::sleep(Duration::from_millis(800));
+        let mut sh = Shared::new(path.into(), 15, Mode::Publish, url.clone());
+        sh.out_size = Some((1024, 576));
+        sh.stall_ms.store(1000, Ordering::Relaxed);
+        (server, Arc::new(sh), url)
+    }
+
+    /// The PiP quality option changes the texture size mid-session (21:13:02
+    /// in game: ffmpeg restarted and the viewer was lost). The output stays
+    /// 1024x576 and one reader keeps receiving through 512, 2048 and 1024
+    /// sources with a single ffmpeg.
+    #[test]
+    #[ignore]
+    fn source_size_change_keeps_the_same_reader() {
+        let (mut server, sh, url) = publish_rig("sizes");
+        let enc = start_encoder(&sh);
+        let mut id = 0;
+        let up = Instant::now();
+        while field(&sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed_sized(&sh, 512, 512, 90, 0.5, &mut id);
+        }
+        let reader = {
+            let url = url.clone();
+            std::thread::spawn(move || read_for(&url, 12, 1024 * 576))
+        };
+        feed_sized(&sh, 512, 512, 90, 3.0, &mut id);
+        let small = sh.render();
+        feed_sized(&sh, 2048, 2048, 150, 3.0, &mut id);
+        let large = sh.render();
+        let t = Instant::now();
+        while !reader.is_finished() && t.elapsed() < Duration::from_secs(30) {
+            feed_sized(&sh, 1024, 1024, 200, 0.5, &mut id);
+        }
+        let (frames, wall, clean) = reader.join().unwrap();
+        let end = sh.render();
+        stop(&sh, enc);
+        let _ = server.kill();
+        let _ = server.wait();
+        println!("SIZES small: {small}");
+        println!("SIZES large: {large}");
+        println!("SIZES end: {end}");
+        println!("SIZES reader frames={frames} wall_s={wall:.1} clean={clean}");
+        assert_eq!(
+            field(&small, "detail"),
+            "limited_by_source_upscaled_x2.00",
+            "{small}"
+        );
+        assert_eq!(field(&large, "detail"), "full", "{large}");
+        for st in [&small, &large, &end] {
+            assert_eq!(field(st, "out"), "1024x576", "{st}");
+        }
+        assert_eq!(field(&end, "ffmpeg_starts"), "1", "{end}");
+        assert!(
+            clean && wall >= 11.0,
+            "reader ended early: {wall:.1} s clean={clean}"
+        );
+        assert!(frames >= 140, "frames {frames}");
+    }
+
+    /// Ticks stop for longer than the server's 3 s read timeout (the
+    /// single-player pause): the last frame keeps going out, the state says
+    /// so, and the same reader keeps receiving until ticks come back.
+    #[test]
+    #[ignore]
+    fn paused_ticks_keep_the_same_reader() {
+        let (mut server, sh, url) = publish_rig("pause");
+        let enc = start_encoder(&sh);
+        let mut id = 0;
+        let up = Instant::now();
+        while field(&sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed_sized(&sh, 1024, 1024, 120, 0.5, &mut id);
+        }
+        let reader = {
+            let url = url.clone();
+            std::thread::spawn(move || read_for(&url, 14, 1024 * 576))
+        };
+        feed_sized(&sh, 1024, 1024, 120, 3.0, &mut id);
+        let before = sh.render();
+        std::thread::sleep(Duration::from_secs(4));
+        let paused = sh.render();
+        std::thread::sleep(Duration::from_secs(3));
+        let paused_late = sh.render();
+        let t = Instant::now();
+        while !reader.is_finished() && t.elapsed() < Duration::from_secs(30) {
+            feed_sized(&sh, 1024, 1024, 120, 0.5, &mut id);
+        }
+        let (frames, wall, clean) = reader.join().unwrap();
+        let end = sh.render();
+        let took = stop(&sh, enc);
+        let _ = server.kill();
+        let _ = server.wait();
+        println!("PAUSE before: {before}");
+        println!("PAUSE paused 4 s: {paused}");
+        println!("PAUSE paused 7 s: {paused_late}");
+        println!("PAUSE end: {end}");
+        println!(
+            "PAUSE reader frames={frames} wall_s={wall:.1} clean={clean} stop_ms={}",
+            took.as_millis()
+        );
+        assert_eq!(field(&paused, "state"), "paused_no_ticks", "{paused}");
+        assert_eq!(
+            field(&paused_late, "state"),
+            "paused_no_ticks",
+            "{paused_late}"
+        );
+        assert_eq!(field(&paused_late, "ffmpeg"), "running", "{paused_late}");
+        let ka0: u64 = field(&before, "keepalive").parse().unwrap();
+        let ka1: u64 = field(&paused_late, "keepalive").parse().unwrap();
+        assert!(ka1 >= ka0 + 12, "keepalive {ka0}->{ka1}");
+        assert_eq!(field(&end, "ffmpeg_starts"), "1", "{end}");
+        assert_eq!(field(&end, "state"), "running", "{end}");
+        assert!(
+            clean && wall >= 13.0,
+            "reader ended early: {wall:.1} s clean={clean}"
+        );
+        assert!(took < Duration::from_secs(3));
+    }
 }
