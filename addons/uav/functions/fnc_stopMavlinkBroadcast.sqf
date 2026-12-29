@@ -15,3 +15,4 @@ if (!isNull _broadcastingUav) then {
 };
 
 player setVariable [QGVAR(broadcastingUav), objNull];
+GVAR(lanAddress) = "";

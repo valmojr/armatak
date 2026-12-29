@@ -7,3 +7,5 @@ PREP(parseMavlinkCallbackData);
 PREP(startObservation);
 PREP(selectObservationSource);
 PREP(stopObservation);
+PREP(lanAddress);
+PREP(videoUrlInfo);
