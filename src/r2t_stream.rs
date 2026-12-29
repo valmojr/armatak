@@ -3073,6 +3073,190 @@ mod tests {
         forget_oldest_stopped(&mut running, 1);
         assert_eq!(running.len(), 3);
     }
+
+    #[cfg(windows)]
+    mod d3d {
+        use super::super::capture::Capture;
+        use super::super::*;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        pub(super) fn device() -> (ID3D11Device, ID3D11DeviceContext) {
+            let mut dev = None;
+            let mut ctx = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_FLAG(0),
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+                .expect("WARP device");
+            }
+            (dev.unwrap(), ctx.unwrap())
+        }
+
+        pub(super) struct Surface {
+            pub tex: ID3D11Texture2D,
+            rtv: ID3D11RenderTargetView,
+        }
+
+        impl Surface {
+            pub fn new(dev: &ID3D11Device, w: u32, h: u32, format: i32, samples: u32) -> Self {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT(format),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: samples,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                unsafe {
+                    let mut tex = None;
+                    dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+                    let tex = tex.unwrap();
+                    let mut rtv = None;
+                    dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                        .unwrap();
+                    Surface {
+                        tex,
+                        rtv: rtv.unwrap(),
+                    }
+                }
+            }
+
+            /// Fills with gray `v` (0..1).
+            pub fn fill(&self, ctx: &ID3D11DeviceContext, v: f32) {
+                unsafe { ctx.ClearRenderTargetView(&self.rtv, &[v, v, v, 1.0]) };
+            }
+        }
+
+        /// Ticks until a frame is read back.
+        pub(super) fn tick_until_frame(cap: &mut Capture, s: &Surface, id: u32) -> Frame {
+            for _ in 0..200 {
+                let out = unsafe { cap.tick(&s.tex, id) }.unwrap();
+                if let Some(f) = out.frame {
+                    return f;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no frame read back");
+        }
+
+        #[test]
+        fn warp_capture_reads_new_frames_and_skips_repeats() {
+            let (dev, ctx) = device();
+            let s = Surface::new(&dev, 64, 32, 28, 1);
+            s.fill(&ctx, 0.5);
+            let mut cap = Capture::default();
+            let first = unsafe { cap.tick(&s.tex, 7) }.unwrap();
+            assert!(first.copied && !first.repeat && first.frame.is_none());
+            let f = tick_until_frame(&mut cap, &s, 7);
+            assert_eq!((f.width, f.height, f.frame_id), (64, 32, 7));
+            assert!(f.data.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 1));
+            let again = unsafe { cap.tick(&s.tex, 7) }.unwrap();
+            assert!(again.repeat && !again.copied && again.frame.is_none());
+            let never = unsafe { cap.tick(&s.tex, crate::r2t::FRAME_NEVER) }.unwrap();
+            assert!(never.repeat && !never.copied);
+            s.fill(&ctx, 1.0);
+            let f = tick_until_frame(&mut cap, &s, 8);
+            assert_eq!(f.frame_id, 8);
+            assert!(f.data.chunks_exact(4).all(|p| p[..3] == [255, 255, 255]));
+        }
+
+        /// The metadata measured in a tick comes back with the picture
+        /// copied in that tick, however late the readback is.
+        #[test]
+        fn warp_capture_keeps_each_frame_with_its_metadata() {
+            let (dev, ctx) = device();
+            let s = Surface::new(&dev, 32, 32, 28, 1);
+            let mut cap = Capture::default();
+            let mut back = Vec::new();
+            for id in 1..=12u32 {
+                s.fill(&ctx, (id * 20) as f32 / 255.0);
+                let mut meta = crate::klv::frame::tests::sample();
+                meta.utc_us = u64::from(id);
+                let out = unsafe { cap.tick_meta(&s.tex, id, Some(Arc::new(meta))) }.unwrap();
+                back.extend(out.frame);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for _ in 0..50 {
+                let out = unsafe { cap.tick(&s.tex, 12) }.unwrap();
+                back.extend(out.frame);
+            }
+            assert!(back.len() >= 6, "frames read {}", back.len());
+            for f in &back {
+                let meta = f.meta.as_ref().expect("metadata");
+                assert_eq!(meta.utc_us, u64::from(f.frame_id));
+                let v = (f.frame_id * 20) as u8;
+                assert!(f.data.chunks_exact(4).all(|p| p[0].abs_diff(v) <= 1), "frame {}", f.frame_id);
+            }
+        }
+
+        /// Game-thread cost of a capture tick by texture size, on WARP (a CPU
+        /// rasteriser, so only an indication of the mapped-copy part):
+        /// `cargo test --release --lib warp_capture_cost -- --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        fn warp_capture_cost() {
+            let (dev, ctx) = device();
+            for edge in [512u32, 1024, 2048] {
+                let s = Surface::new(&dev, edge, edge, 28, 1);
+                let mut cap = Capture::default();
+                let (mut total, mut worst, mut n) = (Duration::ZERO, Duration::ZERO, 0u32);
+                for id in 1..=40u32 {
+                    s.fill(&ctx, (id % 10) as f32 / 10.0);
+                    let t = Instant::now();
+                    let out = unsafe { cap.tick(&s.tex, id) }.unwrap();
+                    let dt = t.elapsed();
+                    if id > 4 {
+                        total += dt;
+                        worst = worst.max(dt);
+                        n += u32::from(out.frame.is_some());
+                    }
+                    // A game frame between ticks, as at 15 fps.
+                    std::thread::sleep(Duration::from_millis(66));
+                }
+                let avg = total.as_secs_f64() * 1000.0 / 36.0;
+                println!(
+                    "WARP_COST {edge}x{edge}: tick avg={avg:.2} ms max={:.2} ms frames_read={n}/36",
+                    worst.as_secs_f64() * 1000.0
+                );
+            }
+        }
+
+        #[test]
+        fn warp_capture_resolves_msaa_and_handles_size_change() {
+            let (dev, ctx) = device();
+            let s = Surface::new(&dev, 32, 32, 87, 4);
+            s.fill(&ctx, 1.0);
+            let mut cap = Capture::default();
+            let f = tick_until_frame(&mut cap, &s, 1);
+            assert!(f.data.chunks_exact(4).all(|p| p[..3] == [255, 255, 255]));
+            let bigger = Surface::new(&dev, 48, 16, 28, 1);
+            bigger.fill(&ctx, 0.0);
+            let out = unsafe { cap.tick(&bigger.tex, 2) }.unwrap();
+            assert!(out.size_changed && out.copied);
+            let f = tick_until_frame(&mut cap, &bigger, 2);
+            assert_eq!((f.width, f.height), (48, 16));
+            let bad = Surface::new(&dev, 16, 16, 10, 1);
+            assert!(unsafe { cap.tick(&bad.tex, 3) }.is_err());
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
