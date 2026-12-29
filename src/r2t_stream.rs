@@ -4333,3 +4333,255 @@ mod net_tests {
         assert!(took < Duration::from_secs(3));
     }
 }
+
+/// The KLV path end to end through a MediaMTX of our own: frames with
+/// metadata in, SRT out, RTSP and SRT readers. Needs ARMATAK_TEST_MEDIAMTX;
+/// ARMATAK_KLV_OUT keeps the files (readback, KLV units, expected values).
+#[cfg(test)]
+mod klv_net_tests {
+    use super::*;
+    use crate::klv::experiment::tests::demux;
+    use crate::klv::experiment::{csv_line, CSV_HEADER};
+    use crate::klv::st0601;
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::path::{Path, PathBuf};
+
+    const W: u32 = 1024;
+    const H: u32 = 576;
+
+    fn free_tcp() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn free_udp() -> u16 {
+        UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn field<'a>(status: &'a str, key: &str) -> &'a str {
+        status
+            .split(' ')
+            .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+            .unwrap_or("")
+    }
+
+    fn labels() -> Labels {
+        Labels {
+            callsign: "UAV-1".into(),
+            platform: "AR-2 Darter".into(),
+        }
+    }
+
+    fn utc_now_us() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64
+    }
+
+    /// Frame `i`: gray level and platform heading both give `i % 8`, so a
+    /// decoded picture and its KLV can be checked to be the same frame.
+    fn gray_for(i: u32) -> u8 {
+        40 + (i % 8) as u8 * 25
+    }
+
+    fn meta_for(i: u32) -> Arc<FrameMeta> {
+        let mut m = crate::klv::frame::tests::sample();
+        let h = ((i % 8) as f64 * 45.0).to_radians();
+        m.platform_dir = [h.sin(), h.cos(), 0.0];
+        m.utc_us = utc_now_us();
+        m.corners = Some([
+            [14800.0, 16500.0, 100.0],
+            [15200.0, 16500.0, 100.0],
+            [15150.0, 16150.0, 100.0],
+            [14850.0, 16150.0, 100.0],
+        ]);
+        Arc::new(m)
+    }
+
+    struct Rig {
+        server: Child,
+        sh: Arc<Shared>,
+        rtsp: u16,
+        srt: u16,
+        path: String,
+        dir: PathBuf,
+    }
+
+    impl Rig {
+        fn new(path: &str) -> Rig {
+            let exe = std::env::var("ARMATAK_TEST_MEDIAMTX").expect("ARMATAK_TEST_MEDIAMTX");
+            let (rtsp, srt) = (free_tcp(), free_udp());
+            let dir = std::env::var("ARMATAK_KLV_OUT")
+                .map(|d| PathBuf::from(d).join(path))
+                .unwrap_or_else(|_| std::env::temp_dir().join(format!("armatak-klv-{path}-{rtsp}")));
+            std::fs::create_dir_all(&dir).unwrap();
+            let yml = dir.join("mediamtx.yml");
+            std::fs::write(
+                &yml,
+                format!(
+                    "logLevel: warn\nreadTimeout: 3s\nrtspTransports: [tcp]\nrtspAddress: 127.0.0.1:{rtsp}\nrtmp: false\nhls: false\nwebrtc: false\nmoq: false\nsrt: true\nsrtAddress: 127.0.0.1:{srt}\napi: false\npaths:\n  all_others:\n"
+                ),
+            )
+            .unwrap();
+            let server = Command::new(exe)
+                .arg(&yml)
+                .current_dir(&dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("mediamtx");
+            let up = Instant::now();
+            while TcpStream::connect(("127.0.0.1", rtsp)).is_err() {
+                assert!(up.elapsed() < Duration::from_secs(5), "mediamtx did not start");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut sh = Shared::new(
+                path.into(),
+                15,
+                Mode::Publish,
+                format!("rtsp://127.0.0.1:{rtsp}/{path}"),
+            );
+            sh.out_size = Some((W, H));
+            sh.stall_ms.store(1000, Ordering::Relaxed);
+            sh.klv = Some(KlvConfig {
+                srt_port: srt,
+                map: crate::klv::frame::tests::altis(),
+                labels: labels(),
+            });
+            Rig {
+                server,
+                sh: Arc::new(sh),
+                rtsp,
+                srt,
+                path: path.into(),
+                dir,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("rtsp://127.0.0.1:{}/{}", self.rtsp, self.path)
+        }
+
+        /// Starts copying `read:<path>` over SRT, raw TS, to `file`.
+        fn srt_reader(&self, file: &Path) -> Child {
+            let url = format!(
+                "srt://127.0.0.1:{}?streamid=read:{}&mode=caller&latency=120000",
+                self.srt, self.path
+            );
+            Command::new(ffmpeg_program())
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "data", "-i", &url])
+                .args(["-map", "0", "-c", "copy", "-f", "data"])
+                .arg(file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("ffmpeg SRT reader")
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+        }
+    }
+
+    fn start_encoder(sh: &Arc<Shared>) -> std::thread::JoinHandle<()> {
+        let sh = Arc::clone(sh);
+        std::thread::spawn(move || encoder_loop(sh))
+    }
+
+    fn stop(sh: &Shared, enc: std::thread::JoinHandle<()>) -> Duration {
+        let start = Instant::now();
+        sh.stop.store(true, Ordering::Relaxed);
+        sh.mailbox.close();
+        sh.kill_child();
+        enc.join().unwrap();
+        start.elapsed()
+    }
+
+    /// Frames of `w`x`h` at 15 fps with gray and metadata of their number;
+    /// the metadata given is kept for the expected values.
+    fn feed(sh: &Shared, w: u32, h: u32, secs: f64, id: &mut u32, sent: &mut Vec<Arc<FrameMeta>>) {
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < secs {
+            *id += 1;
+            let v = gray_for(*id);
+            let meta = meta_for(*id);
+            sent.push(Arc::clone(&meta));
+            lock(&sh.status).last_tick = Some(Instant::now());
+            sh.mailbox.put(Frame {
+                width: w,
+                height: h,
+                layout: Layout::Bgra,
+                frame_id: *id,
+                data: [v, v, v, 255].repeat((w * h) as usize),
+                meta: Some(meta),
+            });
+            std::thread::sleep(Duration::from_millis(66));
+        }
+    }
+
+    /// One RTSP reader that decodes the video for `secs`: (frames, wall
+    /// seconds, clean exit).
+    fn read_for(url: &str, secs: u32) -> (usize, f64, bool) {
+        let start = Instant::now();
+        let out = Command::new(ffmpeg_program())
+            .args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", url])
+            .args(["-t", &secs.to_string(), "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .output()
+            .expect("ffmpeg reader");
+        let frame = (W * H) as usize;
+        (
+            out.stdout.len() / frame,
+            start.elapsed().as_secs_f64(),
+            out.status.success() && out.stdout.len().is_multiple_of(frame),
+        )
+    }
+
+    /// `source_size_change_keeps_the_same_reader` on the KLV path: one RTSP
+    /// reader through 512, 2048 and 1024 sources, one ffmpeg, KLV all along.
+    #[test]
+    #[ignore]
+    fn source_size_change_keeps_the_same_reader_with_klv() {
+        let rig = Rig::new("klvsizes");
+        let enc = start_encoder(&rig.sh);
+        let (mut id, mut sent) = (0, Vec::new());
+        let up = Instant::now();
+        while field(&rig.sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed(&rig.sh, 512, 512, 0.5, &mut id, &mut sent);
+        }
+        let reader = {
+            let url = rig.url();
+            std::thread::spawn(move || read_for(&url, 12))
+        };
+        feed(&rig.sh, 512, 512, 3.0, &mut id, &mut sent);
+        let small = rig.sh.render();
+        feed(&rig.sh, 2048, 2048, 3.0, &mut id, &mut sent);
+        let large = rig.sh.render();
+        let t = Instant::now();
+        while !reader.is_finished() && t.elapsed() < Duration::from_secs(30) {
+            feed(&rig.sh, 1024, 1024, 0.5, &mut id, &mut sent);
+        }
+        let (frames, wall, clean) = reader.join().unwrap();
+        let end = rig.sh.render();
+        stop(&rig.sh, enc);
+        println!("KLV SIZES small: {small}");
+        println!("KLV SIZES large: {large}");
+        println!("KLV SIZES end: {end}");
+        println!("KLV SIZES reader frames={frames} wall_s={wall:.1} clean={clean}");
+        for st in [&small, &large, &end] {
+            assert_eq!(field(st, "out"), "1024x576", "{st}");
+            assert_eq!(field(st, "klv"), "srt", "{st}");
+        }
+        assert_eq!(field(&end, "ffmpeg_starts"), "1", "{end}");
+        let klv_sent: u64 = field(&end, "klv_sent").parse().unwrap();
+        let delivered: u64 = field(&end, "delivered").parse().unwrap();
+        assert!(klv_sent >= delivered && delivered > 150, "{end}");
+        assert!(clean && wall >= 11.0, "reader ended early: {wall:.1} s clean={clean}");
+        assert!(frames >= 140, "frames {frames}");
+    }
+}
