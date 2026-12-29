@@ -313,10 +313,10 @@ pub(crate) fn home_position_packet(
     lat_deg: f64,
     lon_deg: f64,
     alt_msl_m: f32,
-    heading_deg: f32,
 ) -> Vec<u8> {
-    let yaw = normalize_heading_deg(heading_deg).to_radians();
-    let q = [(yaw * 0.5).cos(), 0.0f32, 0.0f32, (yaw * 0.5).sin()];
+    // Heading and slope of the take-off position are not recorded: NaN, as
+    // the spec asks when an accurate quaternion cannot be supplied.
+    let q = [f32::NAN; 4];
 
     let mut msg = Vec::with_capacity(52);
     msg.extend_from_slice(&((lat_deg * 1e7).round() as i32).to_le_bytes());

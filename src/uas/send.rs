@@ -200,7 +200,6 @@ pub(crate) fn system_packets(
             system.home_lat_deg,
             system.home_lon_deg,
             system.home_alt_msl_m,
-            payload.heading_deg,
         ),
         component_heartbeat_packet(system_id, GIMBAL_COMPONENT_ID, MAV_TYPE_GIMBAL),
         gimbal_manager_information_packet(system_id),

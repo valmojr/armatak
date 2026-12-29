@@ -13,7 +13,6 @@ pub(crate) struct LatestUasSystem {
     pub lon_deg: f64,
     pub alt_msl_m: f32,
     pub rel_alt_m: f32,
-    pub heading_deg: f32,
     pub cameras: CameraSet,
     /// The camera component a ground station last asked to stream
     /// (VIDEO_START_STREAMING); logged only. Each camera has its own URI,
@@ -56,7 +55,6 @@ pub(crate) fn record_system(system_id: u8, mavlink_identity: &str, payload: &Uas
                 lon_deg: payload.lon_deg,
                 alt_msl_m: payload.alt_msl_m,
                 rel_alt_m: payload.rel_alt_m,
-                heading_deg: payload.heading_deg,
                 cameras: CameraSet::from_payload(payload),
                 selected_camera_component,
                 home_lat_deg: home.0,

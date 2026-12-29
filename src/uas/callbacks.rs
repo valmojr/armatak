@@ -811,7 +811,6 @@ fn requested_message_packets(
             system.home_lat_deg,
             system.home_lon_deg,
             system.home_alt_msl_m,
-            system.heading_deg,
         )],
         259 => views
             .iter()
