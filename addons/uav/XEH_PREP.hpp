@@ -11,3 +11,4 @@ PREP(lanAddress);
 PREP(videoUrlInfo);
 PREP(cameraSources);
 PREP(cameraPose);
+PREP(cameraUrl);
