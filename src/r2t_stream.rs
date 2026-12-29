@@ -2346,6 +2346,153 @@ fn status_cmd() -> String {
     }
 }
 
+fn cam_status_cmd(key: &str) -> String {
+    match lock(&LAST_BY_KEY).iter().find(|(k, _)| k == key) {
+        Some((_, sh)) => sh.render(),
+        None => "OK state=idle".into(),
+    }
+}
+
+/// `uas:r2t_cam_tick [keys]`: the rate check of several sessions in one
+/// call. Mirrors take the tick; capture sessions that are due are listed,
+/// and the game thread follows with `uas:r2t_cam_capture` for them in the
+/// same frame. Never touches the engine.
+fn cam_tick_cmd(keys: Vec<String>) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = keys;
+        "ERR_UNSUPPORTED_PLATFORM".into()
+    }
+    #[cfg(windows)]
+    {
+        let mut slots = lock(&SESSIONS);
+        let mut due = Vec::new();
+        let mut errors = Vec::new();
+        for key in keys {
+            match slots.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, s)) => match s.poll() {
+                    Poll::Due => due.push(key),
+                    Poll::Skip | Poll::Mirror => {}
+                    Poll::WrongThread => errors.push(format!("{key}=ERR_WRONG_THREAD")),
+                },
+                None => errors.push(format!("{key}=idle")),
+            }
+        }
+        if errors.is_empty() {
+            format!("OK due={}", due.join(","))
+        } else {
+            format!("OK due={} {}", due.join(","), errors.join(" "))
+        }
+    }
+}
+
+/// Captures several sessions under one graphics lock, each with the
+/// metadata measured for its own camera in this frame (`[]` for none).
+#[cfg(windows)]
+pub(crate) fn capture_many<E: Engine>(
+    slots: &mut [(String, Session)],
+    entries: Vec<(String, Option<FrameMeta>)>,
+    engine: &E,
+) -> Vec<(String, String)> {
+    let start = Instant::now();
+    let mut replies = Vec::new();
+    let mut jobs: Vec<(usize, Option<Arc<FrameMeta>>)> = Vec::new();
+    for (key, meta) in entries {
+        let Some(i) = slots.iter().position(|(k, _)| *k == key) else {
+            replies.push((key, "OK idle".into()));
+            continue;
+        };
+        let s = &mut slots[i].1;
+        if s.shared.mirror {
+            replies.push((key, "OK mirror".into()));
+        } else if !s.on_owner() {
+            replies.push((key, "ERR_WRONG_THREAD".into()));
+        } else if !s.is_due(start, Duration::ZERO) {
+            lock(&s.shared.status).skipped += 1;
+            replies.push((key, "OK skip".into()));
+        } else if jobs.iter().any(|(j, _)| *j == i) {
+            replies.push((key, "ERR_DUPLICATE".into()));
+        } else {
+            s.advance(start);
+            jobs.push((i, meta.map(Arc::new)));
+        }
+    }
+    if jobs.is_empty() {
+        return replies;
+    }
+    let locked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let t0 = Instant::now();
+        let guard = engine.acquire()?;
+        let wait = t0.elapsed();
+        let mut steps = Vec::with_capacity(jobs.len());
+        for (i, meta) in &jobs {
+            let t = Instant::now();
+            let step = slots[*i].1.step(engine, meta.clone());
+            steps.push((step, t.elapsed()));
+        }
+        drop(guard);
+        Ok::<_, String>((wait, steps))
+    }));
+    match locked {
+        Ok(Ok((wait, steps))) => {
+            for ((i, _), (step, hold)) in jobs.iter().zip(steps) {
+                let (key, s) = &mut slots[*i];
+                let reply = s.finish(start, Ok(Ok((step, wait + hold, hold))));
+                replies.push((key.clone(), reply));
+            }
+        }
+        Ok(Err(e)) => {
+            for (i, _) in &jobs {
+                let (key, s) = &mut slots[*i];
+                replies.push((key.clone(), s.finish(start, Ok(Err(e.clone())))));
+            }
+        }
+        Err(_) => {
+            for (i, _) in &jobs {
+                let (key, s) = &mut slots[*i];
+                replies.push((key.clone(), s.finish(start, Err(Box::new("tick panic") as Box<dyn std::any::Any + Send>))));
+            }
+        }
+    }
+    replies
+}
+
+fn cam_capture_cmd(entries: Vec<(String, Vec<f64>)>) -> String {
+    let utc_us = now_utc_us();
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    for (key, values) in entries {
+        if values.is_empty() {
+            parsed.push((key, None));
+            continue;
+        }
+        match FrameMeta::from_tick(&values, utc_us) {
+            Ok(m) => parsed.push((key, Some(m))),
+            Err(e) => errors.push(format!("{key}={e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parsed;
+        "ERR_UNSUPPORTED_PLATFORM".into()
+    }
+    #[cfg(windows)]
+    {
+        let mut slots = lock(&SESSIONS);
+        for (key, reply) in capture_many(&mut slots, parsed, &engine::RealEngine) {
+            if reply.starts_with("ERR") {
+                errors.push(format!("{key}={reply}"));
+            }
+        }
+        if errors.is_empty() {
+            "OK".into()
+        } else {
+            format!("ERR {}", errors.join(" "))
+        }
+    }
+}
+
+
 /// Kills ffmpeg without taking locks; for DLL detach.
 pub fn on_unload() {
     #[cfg(windows)]
@@ -2389,6 +2536,75 @@ pub fn r2t_publish_klv(
     guarded(move || match klv_config(srt_port, &transform, callsign, platform) {
         Ok(klv) => start_cmd_sized(name, fps, Mode::Publish, url, Some((width, height)), Some(klv)),
         Err(e) => e,
+    })
+}
+
+/// `uas:r2t_cam_publish [key, name, fps, url, width, height, srtPort,
+/// transform, callsign, platform]`: as `uas:r2t_publish_klv`, as one of
+/// several sessions, addressed by `key`. `srtPort` 0 publishes video only.
+/// Drive it with `uas:r2t_cam_tick` and `uas:r2t_cam_capture`.
+#[allow(clippy::too_many_arguments)]
+pub fn r2t_cam_publish(
+    key: String,
+    name: String,
+    fps: u32,
+    url: String,
+    width: u32,
+    height: u32,
+    srt_port: u32,
+    transform: Vec<String>,
+    callsign: String,
+    platform: String,
+) -> String {
+    guarded(move || {
+        if key.is_empty() {
+            return "ERR_INVALID_KEY".into();
+        }
+        match optional_klv(srt_port, &transform, callsign, platform) {
+            Ok(klv) => start_keyed(key, name, fps, Mode::Publish, url, Some((width, height)), klv),
+            Err(e) => e,
+        }
+    })
+}
+
+
+/// `uas:r2t_cam_tick [keys]`, see `cam_tick_cmd`.
+pub fn r2t_cam_tick(keys: Vec<String>) -> String {
+    guarded(move || cam_tick_cmd(keys))
+}
+
+/// `uas:r2t_cam_capture [[key, values], ...]`, see `capture_many`. `values`
+/// as for `uas:r2t_tick_klv`, or `[]`.
+pub fn r2t_cam_capture(entries: Vec<(String, Vec<f64>)>) -> String {
+    guarded(move || cam_capture_cmd(entries))
+}
+
+/// `uas:r2t_cam_status [key]`: the status of that session, kept after it
+/// stops.
+pub fn r2t_cam_status(key: String) -> String {
+    guarded(move || cam_status_cmd(&key))
+}
+
+/// `uas:r2t_cam_stop [key]`.
+pub fn r2t_cam_stop(key: String) -> String {
+    guarded(move || {
+        #[cfg(not(windows))]
+        {
+            let _ = key;
+            "OK not_running".into()
+        }
+        #[cfg(windows)]
+        {
+            let taken = {
+                let mut slots = lock(&SESSIONS);
+                let index = slots.iter().position(|(k, _)| *k == key);
+                index.map(|i| take_session(&mut slots, i))
+            };
+            match taken {
+                Some(session) => session.stop_with(&engine::RealEngine),
+                None => "OK not_running".into(),
+            }
+        }
     })
 }
 
