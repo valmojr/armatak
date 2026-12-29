@@ -4844,4 +4844,77 @@ mod klv_net_tests {
         assert!(clean && wall >= 11.0, "reader ended early: {wall:.1} s clean={clean}");
         assert!(frames >= 140, "frames {frames}");
     }
+
+    /// `paused_ticks_keep_the_same_reader` on the KLV path. During the
+    /// pause the re-sent frame keeps the KLV of the frame it shows: its
+    /// time does not advance.
+    #[test]
+    #[ignore]
+    fn paused_ticks_keep_the_same_reader_with_klv() {
+        let rig = Rig::new("klvpause");
+        let enc = start_encoder(&rig.sh);
+        let (mut id, mut sent) = (0, Vec::new());
+        let up = Instant::now();
+        while field(&rig.sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed(&rig.sh, 1024, 1024, 0.5, &mut id, &mut sent);
+        }
+        let back_ts = rig.dir.join("pause-readback.ts");
+        let mut srt_reader = rig.srt_reader(&back_ts);
+        let reader = {
+            let url = rig.url();
+            std::thread::spawn(move || read_for(&url, 14))
+        };
+        feed(&rig.sh, 1024, 1024, 3.0, &mut id, &mut sent);
+        let before = rig.sh.render();
+        let last_before_pause = sent.last().unwrap().utc_us;
+        std::thread::sleep(Duration::from_secs(4));
+        let paused = rig.sh.render();
+        std::thread::sleep(Duration::from_secs(3));
+        let paused_late = rig.sh.render();
+        let t = Instant::now();
+        while !reader.is_finished() && t.elapsed() < Duration::from_secs(30) {
+            feed(&rig.sh, 1024, 1024, 0.5, &mut id, &mut sent);
+        }
+        let (frames, wall, clean) = reader.join().unwrap();
+        let _ = srt_reader.kill();
+        let _ = srt_reader.wait();
+        let end = rig.sh.render();
+        let took = stop(&rig.sh, enc);
+        println!("KLV PAUSE before: {before}");
+        println!("KLV PAUSE paused 4 s: {paused}");
+        println!("KLV PAUSE paused 7 s: {paused_late}");
+        println!("KLV PAUSE end: {end}");
+        println!("KLV PAUSE reader frames={frames} wall_s={wall:.1} clean={clean} stop_ms={}", took.as_millis());
+        assert_eq!(field(&paused, "state"), "paused_no_ticks", "{paused}");
+        assert_eq!(field(&paused_late, "state"), "paused_no_ticks", "{paused_late}");
+        assert_eq!(field(&paused_late, "ffmpeg"), "running", "{paused_late}");
+        let ka0: u64 = field(&before, "keepalive").parse().unwrap();
+        let ka1: u64 = field(&paused_late, "keepalive").parse().unwrap();
+        assert!(ka1 >= ka0 + 12, "keepalive {ka0}->{ka1}");
+        assert_eq!(field(&end, "ffmpeg_starts"), "1", "{end}");
+        assert_eq!(field(&end, "state"), "running", "{end}");
+        assert_eq!(field(&end, "klv"), "srt", "{end}");
+        assert!(clean && wall >= 13.0, "reader ended early: {wall:.1} s clean={clean}");
+        assert!(took < Duration::from_secs(3));
+
+        // KLV during the pause: the frame shown, with its own time.
+        let d = demux(&std::fs::read(&back_ts).expect("SRT readback"));
+        let units: Vec<(u64, u64)> = d
+            .klv
+            .iter()
+            .filter_map(|(pts, u)| tags(u).map(|t| (*pts, timestamp(&t))))
+            .collect();
+        let held: Vec<&(u64, u64)> = units.iter().filter(|u| u.1 == last_before_pause).collect();
+        let spread_s = held.last().map_or(0.0, |l| (l.0 - held[0].0) as f64 / 90_000.0);
+        println!(
+            "KLV PAUSE readback: {} KLV units, {} of them carry the last frame's time {} over {spread_s:.1} s of PTS",
+            units.len(),
+            held.len(),
+            last_before_pause
+        );
+        assert!(held.len() >= 12, "held {}", held.len());
+        assert!(spread_s >= 5.0, "spread {spread_s}");
+        assert!(units.windows(2).all(|w| w[1].0 > w[0].0), "PTS not increasing");
+        assert!(units.iter().all(|u| u.1 <= utc_now_us()));
+    }
 }
