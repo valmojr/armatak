@@ -315,8 +315,8 @@ fn poll_queries(
                 }
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => return Err(error),
+            // Nothing left to read ends the poll; any other error is returned.
+            Err(error) => match error.kind() { io::ErrorKind::WouldBlock => break, _ => return Err(error) },
         }
     }
     Ok(())
@@ -496,5 +496,143 @@ mod tests {
             .replace("FPV", "Turret");
         let sample = ObservationSample::from_arma(next).unwrap();
         assert_eq!(session.send(sample), "OK");
+    }
+
+    /// COMMAND_LONG from the ground station (255/190) as MAVLink 2.
+    fn query_v2(command: u16, target: u8, component: u8, param1: f32) -> Vec<u8> {
+        let mut payload = [0; 33];
+        payload[..4].copy_from_slice(&param1.to_le_bytes());
+        payload[28..30].copy_from_slice(&command.to_le_bytes());
+        payload[30] = target;
+        payload[31] = component;
+        frame(&mut 0, 255, 190, 76, 152, &payload)
+    }
+
+    /// The same query as MAVLink 1.
+    fn query_v1(command: u16, target: u8, component: u8, param1: f32) -> Vec<u8> {
+        let mut bytes = vec![0xfe, 33, 0, 255, 190, 76];
+        let mut payload = [0; 33];
+        payload[..4].copy_from_slice(&param1.to_le_bytes());
+        payload[28..30].copy_from_slice(&command.to_le_bytes());
+        payload[30] = target;
+        payload[31] = component;
+        bytes.extend_from_slice(&payload);
+        let crc = mavlink_crc(&bytes[1..], 152);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    fn sample(text: &str) -> ObservationSample {
+        ObservationSample::from_arma(text.into()).unwrap()
+    }
+
+    fn reply_ids(reply: &[Vec<u8>]) -> Vec<(u8, u32)> {
+        reply
+            .iter()
+            .map(|p| (p[6], u32::from(p[7]) | u32::from(p[8]) << 8 | u32::from(p[9]) << 16))
+            .collect()
+    }
+
+    /// Each discovery request gets an ACK and its message; requests for
+    /// another system, an unknown component, or a home that was not sent
+    /// get nothing. MAVLink 1 queries are read too.
+    #[test]
+    fn answers_each_discovery_request() {
+        let s = sample(SAMPLE);
+        let mut seq = [0, 0];
+        let ask = |seq: &mut [u8; 2], q: Vec<u8>| answer(seq, &s, read_query(&q).unwrap());
+        let version = ask(&mut seq, query_v2(520, 7, 1, 0.0));
+        assert_eq!(reply_ids(&version), [(1, 77), (1, 148)]);
+        assert_eq!(&version[1][10 + 60..10 + 76], s.uuid.as_bytes());
+        assert_eq!(reply_ids(&ask(&mut seq, query_v2(521, 7, 100, 0.0))), [(100, 77), (100, 259)]);
+        let home = ask(&mut seq, query_v1(512, 7, 0, 242.0));
+        assert_eq!(reply_ids(&home), [(1, 77), (1, 242)]);
+        assert_eq!(home[1][10 + 8..10 + 12], 100_000i32.to_le_bytes(), "home MSL in mm");
+        assert!(ask(&mut seq, query_v2(520, 8, 1, 0.0)).is_empty(), "another system");
+        assert!(ask(&mut seq, query_v2(520, 7, 50, 0.0)).is_empty(), "unknown component");
+        let no_home = sample(&SAMPLE.replace("[0,0,100]]", "[]]"));
+        assert!(answer(&mut seq, &no_home, read_query(&query_v2(512, 7, 1, 242.0)).unwrap()).is_empty());
+        assert!(read_query(&[0x55; 20]).is_none());
+    }
+
+    fn session(peer: SocketAddr) -> Observation {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Observation {
+            socket,
+            peer,
+            current: None,
+            identities: [None; 251],
+            sequences: [[0; 2]; 251],
+        }
+    }
+
+    fn receive_all(peer: &UdpSocket) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        let mut buffer = [0; 512];
+        while let Ok(size) = peer.recv(&mut buffer) {
+            packets.push(buffer[..size].to_vec());
+        }
+        packets
+    }
+
+    /// Queries waiting from the peer are answered after the telemetry;
+    /// junk and datagrams from elsewhere are ignored, and so are queries
+    /// that arrive with a new generation (the source switched).
+    #[test]
+    fn loopback_answers_queued_queries_only_from_the_peer() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        let mut session = session(peer.local_addr().unwrap());
+        let ours = session.socket.local_addr().unwrap();
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger.send_to(&query_v2(520, 7, 1, 0.0), ours).unwrap();
+        peer.send_to(&[0x55; 12], ours).unwrap();
+        peer.send_to(&query_v2(520, 7, 1, 0.0), ours).unwrap();
+        // Telemetry without position, attitude or home: heartbeats and status.
+        let bare = SAMPLE.replace("[0,0,120,20,1,2,-3],[0,10,90],[0,0,100]", "[],[],[]");
+        assert_eq!(session.send(sample(&bare)), "OK");
+        let ids: Vec<u8> = receive_all(&peer).iter().map(|p| p[7]).collect();
+        assert_eq!(ids, [0, 1, 0, 77, 148], "telemetry, then one answer");
+
+        // A new generation: the pending query belongs to the old source.
+        peer.send_to(&query_v2(520, 7, 1, 0.0), ours).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(session.send(sample(&bare.replace(",2,250,", ",3,10,"))), "OK");
+        let ids: Vec<u8> = receive_all(&peer).iter().map(|p| p[7]).collect();
+        assert_eq!(ids, [0, 1, 0]);
+    }
+
+    /// A peer that is gone (closed port) makes the send fail.
+    #[test]
+    fn closed_peer_reports_a_socket_error() {
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut session = session(closed);
+        assert_eq!(session.send(sample(SAMPLE)), "SOCKET_IO_FAILED");
+    }
+
+    /// The `uas:` commands around one session; the only test that uses
+    /// the shared session.
+    #[test]
+    fn commands_start_send_and_stop_one_session() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap().to_string();
+        assert_eq!(start_observation("nope".into(), peer_addr.clone()), "INVALID_ADDRESS");
+        assert_eq!(start_observation("127.0.0.1:0".into(), "0.0.0.0:9".into()), "INVALID_PEER");
+        assert_eq!(start_observation("127.0.0.1:0".into(), "[::1]:9".into()), "INVALID_PEER");
+        // The port is held by `peer`.
+        assert_eq!(start_observation(peer_addr.clone(), peer_addr.clone()), "BIND_FAILED");
+        if cfg!(target_os = "linux") {
+            // Link-local without an interface cannot be connected to.
+            assert_eq!(start_observation("[::]:0".into(), "[fe80::1]:9".into()), "SOCKET_SETUP_FAILED");
+        }
+        assert_eq!(stop_observation(), "OK");
+        assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
+        assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr.clone()), "OK");
+        assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr), "ALREADY_STARTED");
+        assert_eq!(send_observation(sample(SAMPLE)), "OK");
+        assert_eq!(stop_observation(), "OK");
+        assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
     }
 }
