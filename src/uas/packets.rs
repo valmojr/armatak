@@ -176,12 +176,16 @@ pub(crate) fn attitude_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
 pub(crate) fn vfr_hud_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let heading = (normalize_heading_deg(payload.heading_deg).round() as i16) % 360;
     let throttle = if payload.flying { 50u16 } else { 0u16 };
+    let [north, east, down] = velocity_ned(payload);
+    let ground = north.hypot(east);
 
+    // airspeed: the game gives no air data; ground speed stands in.
     let mut msg = Vec::with_capacity(20);
-    msg.extend_from_slice(&payload.groundspeed_mps.to_le_bytes());
-    msg.extend_from_slice(&payload.groundspeed_mps.to_le_bytes());
+    msg.extend_from_slice(&ground.to_le_bytes());
+    msg.extend_from_slice(&ground.to_le_bytes());
     msg.extend_from_slice(&payload.alt_msl_m.to_le_bytes());
-    msg.extend_from_slice(&0f32.to_le_bytes());
+    // climb, positive up.
+    msg.extend_from_slice(&(-down).to_le_bytes());
     msg.extend_from_slice(&heading.to_le_bytes());
     msg.extend_from_slice(&throttle.to_le_bytes());
     build_v1_packet(payload.system_id, payload.component_id, 74, &msg, 20)
