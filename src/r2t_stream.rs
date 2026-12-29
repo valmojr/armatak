@@ -40,6 +40,14 @@ const MAX_OUT_EDGE: u32 = 1280;
 /// Bounds of an explicit publish size (`uas:r2t_publish`).
 const MIN_OUT_EDGE: u32 = 16;
 const MAX_PUBLISH_EDGE: u32 = 1920;
+const FPS_WINDOW: Duration = Duration::from_secs(5);
+/// Without a tick for this long the session counts as stalled and ffmpeg is
+/// stopped until ticks resume.
+const STALL: Duration = Duration::from_secs(3);
+/// Publish mode: how long the stream is held with the last frame while ticks
+/// are absent (single-player pause), before ffmpeg is stopped.
+const PAUSE_HOLD: Duration = Duration::from_secs(300);
+
 /// What a tick does. The first three are diagnostics with no encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -126,6 +134,130 @@ impl Mailbox {
         self.closed.store(true, Ordering::Relaxed);
         lock(&self.slot).take();
         self.ready.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Status {
+    state: &'static str,
+    /// Source width, height, DXGI format, sample count.
+    src: Option<(u32, u32, i32, u32)>,
+    out: Option<(u32, u32)>,
+    /// Size of the last frame the encoder converted.
+    converted_src: Option<(u32, u32)>,
+    last_frame: Option<u32>,
+    /// `uas:r2t_tick` calls, including rate-limited ones.
+    calls: u64,
+    /// Calls skipped by the rate limit.
+    skipped: u64,
+    /// Ticks that did work.
+    ticks: u64,
+    /// Frames read back from staging.
+    read: u64,
+    /// Engine access refused because it came from the wrong thread.
+    foreign: u64,
+    tick_sum_ms: f64,
+    tick_max_ms: f64,
+    last_tick: Option<Instant>,
+    new: u64,
+    repeat: u64,
+    dropped: u64,
+    /// Last frame re-sent because no new frame arrived (frozen texture),
+    /// to keep the RTSP session alive.
+    keepalive: u64,
+    gpu_busy: u64,
+    missing: u64,
+    sent: u64,
+    size_changes: u64,
+    lock_n: u64,
+    lock_sum_ms: f64,
+    lock_max_ms: f64,
+    hold_sum_ms: f64,
+    hold_max_ms: f64,
+    ffmpeg: &'static str,
+    ffmpeg_starts: u64,
+    ffmpeg_last: Option<String>,
+    /// Frames ffmpeg muxed to the RTSP connection, across restarts.
+    delivered: u64,
+    delivered_base: u64,
+    last_delivery: Option<Instant>,
+    /// (time, delivered) samples from ffmpeg progress reports.
+    delivery_samples: VecDeque<(Instant, u64)>,
+    /// Connection to the RTSP server: idle, unreachable, connecting,
+    /// delivering or backoff.
+    link: &'static str,
+    /// KLV path: off (not configured), srt (publishing with KLV over SRT)
+    /// or rtsp_fallback (SRT unreachable, video only over RTSP).
+    klv: &'static str,
+    /// Access units sent with a KLV packet, across restarts.
+    klv_sent: u64,
+    /// SRT packets retransmitted on NAK, across restarts.
+    srt_rexmit: u64,
+    srt_rexmit_base: u64,
+    last_error: Option<String>,
+}
+
+impl Status {
+    fn error(&mut self, error: String) {
+        if self.last_error.as_deref() != Some(error.as_str()) {
+            log::warn!("uas:r2t stream: {error}");
+        }
+        self.last_error = Some(error);
+    }
+}
+
+/// Delivered frames per second over the recent progress samples.
+fn delivery_fps(samples: &VecDeque<(Instant, u64)>, now: Instant) -> f64 {
+    let mut recent = samples
+        .iter()
+        .filter(|(t, _)| now.duration_since(*t) <= FPS_WINDOW);
+    let Some(first) = recent.next() else {
+        return 0.0;
+    };
+    let last = recent.next_back().unwrap_or(first);
+    // Samples arrive every 0.5 s; a silent ffmpeg means nothing is moving.
+    if now.duration_since(last.0) > Duration::from_secs(2) {
+        return 0.0;
+    }
+    let span = last.0.duration_since(first.0).as_secs_f64();
+    if span <= 0.0 {
+        return 0.0;
+    }
+    (last.1 - first.1) as f64 / span
+}
+
+/// Watchdog and retry timings; shortened in tests.
+#[derive(Clone, Copy)]
+struct Timings {
+    /// A single pipe write stuck this long means ffmpeg stopped reading.
+    write_stall: Duration,
+    /// No muxed frame for this long while frames are offered.
+    mux_stall: Duration,
+    /// TCP connect timeout of the pre-start check.
+    probe: Duration,
+    backoff_base: Duration,
+    backoff_max: Duration,
+    /// "running" needs a delivered frame within this window.
+    delivery_recent: Duration,
+    /// Re-send the last frame when no new one arrived for this long.
+    keepalive: Duration,
+    /// Publish mode: while ticks are absent (game paused), keep re-sending
+    /// the last frame this long before stopping ffmpeg.
+    pause_hold: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Timings {
+            write_stall: Duration::from_secs(3),
+            mux_stall: Duration::from_secs(6),
+            probe: Duration::from_secs(1),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            delivery_recent: Duration::from_secs(2),
+            keepalive: Duration::from_millis(400),
+            pause_hold: PAUSE_HOLD,
+        }
     }
 }
 
@@ -721,4 +853,29 @@ mod tests {
         assert!(m.take(Duration::from_secs(5)).is_none());
         assert!(start.elapsed() < Duration::from_secs(1));
     }
+    #[test]
+    fn fps_counts_delivered_frames_only() {
+        let now = Instant::now();
+        let mut samples = VecDeque::new();
+        assert_eq!(delivery_fps(&samples, now), 0.0);
+        // Steady 15 fps over 4 s of progress reports every 0.5 s.
+        for i in 0..=8u64 {
+            samples.push_back((now - Duration::from_millis(4000 - i * 500), i * 15 / 2));
+        }
+        assert!((delivery_fps(&samples, now) - 15.0).abs() < 0.01);
+        // Three frames handed over in a burst and nothing delivered since:
+        // the old send-time measure read this as 96 fps.
+        let mut burst = VecDeque::new();
+        for _ in 0..6 {
+            burst.push_back((now - Duration::from_millis(3000), 0));
+        }
+        burst.push_back((now, 0));
+        assert_eq!(delivery_fps(&burst, now), 0.0);
+        // Reports stopped (ffmpeg gone): no rate.
+        let mut old = VecDeque::new();
+        old.push_back((now - Duration::from_millis(4000), 0));
+        old.push_back((now - Duration::from_millis(3000), 30));
+        assert_eq!(delivery_fps(&old, now), 0.0);
+    }
+
 }
