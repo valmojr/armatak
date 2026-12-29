@@ -264,3 +264,153 @@ fn autopilot_version_identity_at_wire_offsets() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Footprint: a pinhole camera built only from what MAVLink carries, against
+// the corners the KLV metadata carries for the same frame.
+
+const ASPECT: f64 = 1024.0 / 576.0;
+/// Local metric map: metres per degree, the same for both sides, so only
+/// the geometry is compared.
+const M_LAT: f64 = 111_320.0;
+fn m_lon(lat: f64) -> f64 {
+    111_320.0 * lat.to_radians().cos()
+}
+const LAT0: f64 = 39.9;
+const LON0: f64 = 25.24;
+
+fn map() -> MapTransform {
+    let size = 10_000.0;
+    MapTransform::from_samples(&[
+        size,
+        LAT0,
+        LON0,
+        LAT0,
+        LON0 + size / m_lon(LAT0),
+        LAT0 + size / M_LAT,
+        LON0,
+    ])
+    .unwrap()
+}
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: V3, k: f64) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn unit(a: V3) -> V3 {
+    scale(a, 1.0 / dot(a, a).sqrt())
+}
+
+/// The game side, world x east, y north, z up: view axis and picture up
+/// for a pitch, yaw (from north) and roll (top leaning right).
+fn world_view(pitch: f64, yaw: f64, roll: f64) -> (V3, V3) {
+    let (p, y, r) = (pitch.to_radians(), yaw.to_radians(), roll.to_radians());
+    let dir = [p.cos() * y.sin(), p.cos() * y.cos(), p.sin()];
+    // At the nadir the picture top points along yaw.
+    let level_right = if p.cos() > 1e-9 {
+        unit(cross(dir, [0.0, 0.0, 1.0]))
+    } else {
+        [y.cos(), -y.sin(), 0.0]
+    };
+    let level_up = cross(level_right, dir);
+    (
+        dir,
+        add(scale(level_up, r.cos()), scale(level_right, r.sin())),
+    )
+}
+
+/// Where a ray from `from` meets the plane z = `ground`; none if it does
+/// not go down.
+fn hit(from: V3, ray: V3, ground: f64) -> Option<V3> {
+    (ray[2] < -1e-9).then(|| add(from, scale(ray, (ground - from[2]) / ray[2])))
+}
+
+/// The KLV side: the corner rays of the 16:9 picture as the mod casts them
+/// (fnc_cameraStreamFrame) on flat ground, through `FrameMeta` and the ST
+/// 0601 encoder, read back from tags 82 to 89 (upper left, upper right,
+/// lower right, lower left).
+fn klv_corners(
+    sensor: V3,
+    dir: V3,
+    up: V3,
+    tan_half_v: f64,
+    ground: f64,
+) -> Option<[(f64, f64); 4]> {
+    let right = unit(cross(dir, up));
+    let up = cross(right, dir);
+    let half_w = tan_half_v * ASPECT;
+    let corners: Vec<Option<V3>> = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
+        .iter()
+        .map(|(sx, sy)| {
+            let ray = add(
+                add(dir, scale(right, sx * half_w)),
+                scale(up, sy * tan_half_v),
+            );
+            hit(sensor, unit(ray), ground)
+        })
+        .collect();
+    let all = corners.iter().all(|c| c.is_some());
+    let meta = FrameMeta {
+        utc_us: 1_766_000_000_000_000,
+        sensor,
+        platform_dir: [0.0, 1.0, 0.0],
+        platform_up: [0.0, 0.0, 1.0],
+        cam_dir: dir,
+        cam_up: up,
+        fov: tan_half_v,
+        velocity: [0.0; 3],
+        vision: 0,
+        centre: hit(sensor, dir, ground),
+        corners: all.then(|| {
+            [
+                corners[0].unwrap(),
+                corners[1].unwrap(),
+                corners[2].unwrap(),
+                corners[3].unwrap(),
+            ]
+        }),
+    };
+    let packet = st0601::encode(&meta.to_uas(&map(), &Labels::default(), ASPECT));
+    let items = klv_items(&packet);
+    let read = |tag: u8, limit: f64| {
+        items.iter().find(|(t, _)| *t == tag).map(|(_, v)| {
+            i32::from_be_bytes(v[..4].try_into().unwrap()) as f64 * limit / i32::MAX as f64
+        })
+    };
+    let mut out = [(0.0, 0.0); 4];
+    for (i, corner) in out.iter_mut().enumerate() {
+        let tag = 82 + 2 * i as u8;
+        *corner = (read(tag, 90.0)?, read(tag + 1, 180.0)?);
+    }
+    Some(out)
+}
+
+/// (tag, value) items of an ST 0601 packet with one-byte tags and lengths.
+fn klv_items(packet: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut pos = 16;
+    let len_byte = packet[pos];
+    pos += if len_byte < 128 {
+        1
+    } else {
+        1 + (len_byte & 0x7F) as usize
+    };
+    let mut items = Vec::new();
+    while pos < packet.len() {
+        let (t, l) = (packet[pos], packet[pos + 1] as usize);
+        items.push((t, packet[pos + 2..pos + 2 + l].to_vec()));
+        pos += 2 + l;
+    }
+    items
+}
+
