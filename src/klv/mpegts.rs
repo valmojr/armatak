@@ -321,10 +321,13 @@ mod tests {
     }
 
     fn payload(p: &[u8]) -> &[u8] {
-        match (p[3] >> 4) & 0x3 {
-            0b01 => &p[4..],
-            0b11 => &p[5 + p[4] as usize..],
-            _ => &[],
+        // Every packet written has a payload: control 01, or 11 with an
+        // adaptation field first.
+        assert_eq!(p[3] & 0x10, 0x10, "payload flag");
+        if p[3] & 0x20 == 0 {
+            &p[4..]
+        } else {
+            &p[5 + p[4] as usize..]
         }
     }
 
@@ -399,5 +402,49 @@ mod tests {
         let ts = vec![0x47u8; TS_PACKET_SIZE * 20];
         let sizes: Vec<usize> = datagrams(&ts).map(|d| d.len()).collect();
         assert_eq!(sizes, [1128, 1128, 1128, 376]);
+    }
+
+    /// A frame without KLV writes video packets only.
+    #[test]
+    fn frame_without_klv_has_only_video_packets() {
+        let mut m = TsMuxer::new();
+        let mut out = Vec::new();
+        let au = [0, 0, 0, 1, 9, 0xF0];
+        let frame = TsFrame { access_unit: &au, keyframe: false, pts_90k: 0, pcr_27m: 0, klv: None };
+        m.mux(&frame, &mut out);
+        let pids: Vec<u16> = packets(&out).iter().map(|p| pid(p)).collect();
+        assert_eq!(pids, [0, PMT_PID, VIDEO_PID]);
+    }
+
+    /// Stuffing, packet by packet: 183 bytes of payload leave one byte, an
+    /// adaptation field of length 0; a short payload after a PCR pads the
+    /// field with 0xFF; random access without PCR sets only its flag.
+    #[test]
+    fn short_payloads_are_stuffed_to_188_bytes() {
+        let mut cc = 0;
+        let mut out = Vec::new();
+        write_pes(&mut out, KLV_PID, &mut cc, &[0xAB; 183], None, false);
+        assert_eq!(out.len(), TS_PACKET_SIZE);
+        assert_eq!(out[3], 0x30);
+        assert_eq!(out[4], 0, "one-byte adaptation field");
+        assert_eq!(payload(&out), &[0xAB; 183][..]);
+
+        let mut out = Vec::new();
+        write_pes(&mut out, VIDEO_PID, &mut cc, &[0xCD; 10], Some(27_000_000), false);
+        assert_eq!(out.len(), TS_PACKET_SIZE);
+        assert_eq!(out[3], 0x31, "adaptation field and payload, cc 1");
+        assert_eq!(out[4] as usize, TS_PACKET_SIZE - 5 - 10);
+        assert_eq!(out[5], 0x10, "PCR flag only");
+        assert!(out[12..TS_PACKET_SIZE - 10].iter().all(|b| *b == 0xFF));
+        assert_eq!(payload(&out), &[0xCD; 10][..]);
+
+        let mut out = Vec::new();
+        write_pes(&mut out, VIDEO_PID, &mut cc, &[0xEF; 300], None, true);
+        let pkts = packets(&out);
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[0][5], 0x40, "random access flag only");
+        assert_eq!(pkts[0][4], 1, "flags byte, no PCR");
+        let data: Vec<u8> = pkts.iter().flat_map(|p| payload(p).to_vec()).collect();
+        assert_eq!(data, vec![0xEF; 300]);
     }
 }
