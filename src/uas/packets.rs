@@ -52,6 +52,15 @@ fn cm_per_s(v: f32) -> i16 {
     (v * 100.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
 }
 
+/// VIDEO_STREAM_* vfov extension: centidegrees, 0 when unknown.
+fn vfov_cdeg(vfov_deg: f32) -> u16 {
+    if vfov_deg.is_finite() && vfov_deg > 0.0 {
+        (vfov_deg * 100.0).round().min(36000.0) as u16
+    } else {
+        0
+    }
+}
+
 pub(crate) fn heartbeat_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let mut msg = Vec::with_capacity(9);
     let custom_mode = if payload.flying { 5u32 } else { 0u32 };
@@ -446,6 +455,7 @@ pub(crate) fn video_stream_information_packet_for_component(
     callsign: &str,
     video_uri: &str,
     hfov_deg: f32,
+    vfov_deg: f32,
     stream_id: u8,
     stream_count: u8,
     thermal: bool,
@@ -482,7 +492,10 @@ pub(crate) fn video_stream_information_packet_for_component(
     msg.extend_from_slice(&name);
     msg.extend_from_slice(&uri);
     msg.push(VIDEO_STREAM_ENCODING_H264);
+    // camera_device_id 0 (a MAVLink camera with its own component), then
+    // the vfov extension, cdeg.
     msg.push(0);
+    msg.extend_from_slice(&vfov_cdeg(vfov_deg).to_le_bytes());
 
     build_v2_packet(system_id, component_id, 269, &msg, 109)
 }
@@ -491,6 +504,7 @@ pub(crate) fn video_stream_status_packet_for_component(
     system_id: u8,
     component_id: u8,
     hfov_deg: f32,
+    vfov_deg: f32,
     stream_id: u8,
     thermal: bool,
     format: StreamFormat,
@@ -506,6 +520,7 @@ pub(crate) fn video_stream_status_packet_for_component(
     msg.extend_from_slice(&(hfov_deg.clamp(1.0, 360.0).round() as u16).to_le_bytes());
     msg.push(stream_id);
     msg.push(0);
+    msg.extend_from_slice(&vfov_cdeg(vfov_deg).to_le_bytes());
 
     build_v2_packet(system_id, component_id, 270, &msg, 59)
 }
