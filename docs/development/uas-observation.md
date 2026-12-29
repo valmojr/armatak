@@ -456,3 +456,99 @@ cargo test --lib klv::experiment::tests::klv_experiment -- --ignored --nocapture
 - An independent ST 0601 decoder, with the checksum enforced, decoded all 90 offline packets and all 118 readback packets. Every field was within quantisation of the expected CSV. The unit tests also reproduce the worked examples from the standard.
 - Short check on the development server's `klvtest` path: 150 frames were published with no retransmissions. The SRT readback showed `h264` and `klv`/`KLVA`. All 55 video frames read back had a KLV unit with the same PTS.
 
+## KLV in the UAV feed
+
+The published UAV camera carries MISB ST 0601 metadata for every frame. Each frame's metadata is measured in the game-thread tick that copies that frame.
+
+### What ATAK reads (ATAK CIV 5.5.1.10 source)
+
+- **Player.** `VideoDropDownReceiver` hands each feed to PAR's `pgscmedia` library, which is built on FFmpeg 7.1.1. It opens the first video track, the first audio track and the first KLV track, unless the feed has `ignoreEmbeddedKLV` (`VideoDropDownReceiver.java:1234-1261`).
+- **RTSP works.** The library's FFmpeg build has an RTP handler for `smpte336m` (RFC 6597) that hands each RTP payload over as one KLV packet, so every KLV unit must fit in one RTP packet. RTSP carrying MP2T would work too.
+- **MPEG-TS.** Both synchronous KLV (0x15, `KLVA` metadata descriptor, ST 1402 AU cell removed) and asynchronous KLV (0x06, `KLVA` registration) are accepted.
+- **SRT does not fit.** ATAK's SRT feed passes only the host, port and passphrase to the player (`VideoDropDownReceiver.java:1172-1188`). It cannot select a MediaMTX path, so it is not used.
+- **Tags used.**
+  - The sensor marker comes from tags 13, 14 and 15. ATAK treats tag 15 as MSL and converts it to HAE with EGM96. Tag 4 is the marker title, and the marker UID is `tag10_tag3`.
+  - The SPI comes from tags 23 and 24. Its height comes from DTED, or from tag 25 when "Prefer KLV Frame Center Elevation" is set.
+  - The four corners drive the video overlay ("extrude"). ATAK 5.5 does not draw the map footprint polygon.
+  - At most one marker update every 66 ms.
+- **No HAE tags.** Tags 75 and 78 are not sent. Without them ATAK converts tag 15 itself, and the SPI uses DTED or tag 25. The game's terrain is not the real terrain, so the frame centre and corners from the game are the reference, and ATAK's DTED height of the SPI can differ.
+
+### Transport and address
+
+- The extension encodes with ffmpeg (libx264, FLV on a pipe), muxes MPEG-TS with synchronous KLV itself, and publishes it to MediaMTX over SRT: `127.0.0.1:8890`, stream id `publish:<path>`. The path comes from the stream URL.
+- **Datagram size.** Each SRT datagram carries 6 TS packets: 1128 bytes of payload, 1172 bytes with the IP, UDP and SRT headers, within a 1280-byte MTU.
+- **Address announced to ATAK.** The address is unchanged: `rtsp://<LAN IP>:8554/<path>` with `rtspReliable=1` (RTSP over TCP). MediaMTX serves it as H.264 plus an `SMPTE336M/90000` track. Existing RTSP viewers of that URL keep working.
+- **No SRT.** When MediaMTX does not answer on SRT, the extension falls back to its RTSP publish without KLV. The status shows `klv=rtsp_fallback`; with KLV it shows `klv=srt`.
+- **What the user does in ATAK.**
+  - Open the feed of the UAV as before.
+  - Leave "ignore embedded KLV" off.
+  - To see the footprint on the map, use the video's extrude button.
+  - For the SPI height to follow the game's terrain, enable "Prefer KLV Frame Center Elevation".
+
+### Fields
+
+| Tag | Value | From |
+|---|---|---|
+| 2 | UTC of the tick that copied the frame | system clock in that tick |
+| 3, 4, 59 | callsign | the mod's callsign of the UAV |
+| 10 | platform type | `displayName` of the UAV |
+| 11 | `EO`, `EO NV` or `IR` | vision mode of the published source |
+| 5, 6/90, 7/91 | heading, pitch, roll | `vectorDirVisual` and `vectorUpVisual` of the UAV |
+| 13, 14, 15 | sensor position and altitude (MSL) | camera attach point, ASL |
+| 16, 17 | HFOV and VFOV of the 16:9 picture | the camera's zoom: HFOV = 2·atan(f·16/9), VFOV = 2·atan(f) |
+| 18, 19, 20 | sensor azimuth, elevation and roll relative to the platform | the camera direction and up in model space |
+| 21, 22 | slant range, target width | sensor to frame centre |
+| 23, 24, 25 | frame centre | `terrainIntersectAtASL`, or sea level over water |
+| 26–33, 82–89 | corners, upper left first, clockwise | the same, along the four frustum edges, up to 20 km |
+| 56 | ground speed | `velocity` |
+
+- **Camera source.** The values are always those of the camera whose picture the path carries: driver, turret, or for the UAV's own path whichever camera it follows at that frame.
+- **Positions.** World positions are converted with the mod's map converter (`armatak_client_fnc_convertClientLocation`), sampled at three map corners when the stream starts and applied in Rust in double precision. Every converter in `addons/main/functions/map` is linear.
+- **Corners off the ground.** Without a terrain hit (sky) the centre or the corners are left out.
+
+**Script side.** With KLV on, `uas:r2t_tick` answers `OK due` instead of copying. The EachFrame handler then measures the frame and calls `uas:r2t_tick_klv` with 37 numbers in the same frame. So every copied frame carries its own metadata, and the metadata costs nothing on frames that are not copied.
+
+**Pairing.** The encoder takes one frame in and gives one access unit out (`-bf 0`, zerolatency, FLV timestamps), so the Nth access unit is the Nth frame. The muxer writes the KLV unit with the PTS of that access unit. During a pause the re-sent frame keeps its own metadata, including its time.
+
+### Validation (2026-12-28)
+
+All on our own MediaMTX on free ports.
+
+- **Pairing test** (`klv_frames_pair_through_own_mediamtx`, ignored, `ARMATAK_TEST_MEDIAMTX`). 158 frames went in; each picture's gray level and KLV heading both encode its frame number.
+  - **RTSP, read as ATAK's library reads it:** the SDP has `SMPTE336M/90000`. All 119 KLV RTP packets were each one whole ST 0601 packet with a valid checksum. 118 of 119 had the timestamp of a video access unit; the last one fell at the edge of the capture window.
+  - **SRT readback:** stream_type 0x15 with `KLVA`. 60 of 60 decoded pictures had a KLV unit at their PTS, and picture and KLV agreed on all 60. The 24 extra KLV units came before the first picture, because a new reader gets video from the next IDR.
+  - **Independent ST 0601 decoder, checksum enforced:** decoded all 84 readback packets. Every value was within quantisation of what was sent. The largest errors were 0.003° in heading, 4·10⁻⁸° in position, 0.07 m in altitude and 0.0006° in FOV.
+- **Size change with KLV** (`source_size_change_keeps_the_same_reader_with_klv`). One reader received 180 frames at 1024x576 through 512², 2048² and 1024² sources. It ended clean, with one ffmpeg and `klv=srt` throughout.
+- **Pause with KLV** (`paused_ticks_keep_the_same_reader_with_klv`).
+  - One reader received 194 frames over 15.1 s across a 7 s pause, with one ffmpeg.
+  - During the pause, 16 KLV units over 6.5 s of PTS carried the time of the last frame. The PTS kept increasing.
+- **Unchanged tests.** The RTSP-only `source_size_change_keeps_the_same_reader` and `paused_ticks_keep_the_same_reader` still pass.
+- **Unit tests.** Two capture tests on WARP: metadata stays with the copied frame through late readback, and with KLV a plain tick never copies.
+
+### In-game test plan
+
+1. Fly a UAV with a turret over land, connected and published as usual. In `armatak.log` the start line should read `KLV true`, and the status line `klv=srt`.
+2. In ATAK, open the feed. The sensor marker titled with the callsign and the SPI should appear. The extrude button should show the picture on the map.
+3. **Record the KLV.** On the PC, for 20 s:
+   ```sh
+   ffmpeg -f data -i "srt://127.0.0.1:8890?streamid=read:<path>&mode=caller&latency=120000" -map 0 -c copy -t 20 -f data uav.ts
+   ```
+   Decode its KLV with any ST 0601 decoder.
+4. **Record the game state in the same 20 s.** In the debug console, while in the gunner view, hover still, then run once a second:
+   ```sqf
+   private _u = getConnectedUAV player;
+   diag_log [systemTimeUTC, (getPosASL _u) call armatak_client_fnc_convertClientLocation, getDir _u, screenToWorld [0.5, 0.5], getTerrainHeightASL (screenToWorld [0.5, 0.5])];
+   ```
+   Convert `screenToWorld` with the same function.
+5. **Compare** the KLV units nearest in tag 2 to each log line. Measure the error of each value against its limit:
+
+   | Value | Limit | Why |
+   |---|---|---|
+   | sensor position | ≤ 2 m | the attach point is not the UAV origin |
+   | altitude | ≤ 2 m | same |
+   | heading | ≤ 0.1° | |
+   | frame centre | ≤ 1 m in position, ≤ 1 m in height | measured on a still hover |
+
+   Then turn the turret and zoom. Corner 1 must stay at the picture's upper left, and HFOV/VFOV must follow the zoom at a ratio of 16:9 in their tangents.
+6. **Repeat in three cases:** a pause (Esc for 10 s: the tag-2 time must hold), a PiP quality change (the reader stays), and the driver camera (the angles relative to the platform go to the fixed driver direction).
+
