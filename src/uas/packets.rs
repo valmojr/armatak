@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::time::Instant;
+
 use chrono::Utc;
 
 use super::constants::{
@@ -16,6 +19,14 @@ use super::constants::{
 use super::crc::{build_v1_packet, build_v2_packet, calculate_crc_extra, FieldSpec};
 use super::identity::{fixed_string, normalize_heading_deg, uid2_from_uuid, uid64_from_uuid};
 use super::payload::UasTelemetryPayload;
+
+/// `time_boot_ms`: milliseconds since this extension was loaded, the
+/// "boot" of the simulated vehicle, so it is monotonic and never wraps
+/// in a session (MAVLink: "Timestamp (time since system boot)").
+pub(crate) fn time_boot_ms() -> u32 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    BOOT.get_or_init(Instant::now).elapsed().as_millis().min(u32::MAX as u128) as u32
+}
 
 pub(crate) fn heartbeat_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let mut msg = Vec::with_capacity(9);
@@ -99,7 +110,6 @@ pub(crate) fn gps_raw_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
 }
 
 pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let time_boot_ms = Utc::now().timestamp_millis().max(0) as u32;
     let vx =
         (payload.groundspeed_mps * payload.heading_deg.to_radians().sin() * 100.0).round() as i16;
     let vy =
@@ -107,7 +117,7 @@ pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u
     let heading = (normalize_heading_deg(payload.heading_deg) * 100.0).round() as u16;
 
     let mut msg = Vec::with_capacity(28);
-    msg.extend_from_slice(&time_boot_ms.to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&((payload.lat_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((payload.lon_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((payload.alt_msl_m * 1000.0).round() as i32).to_le_bytes());
@@ -120,13 +130,12 @@ pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u
 }
 
 pub(crate) fn attitude_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let now_ms = Utc::now().timestamp_millis().max(0) as u32;
     let roll = payload.roll_deg.to_radians();
     let pitch = payload.pitch_deg.to_radians();
     let yaw = payload.yaw_deg.to_radians();
 
     let mut msg = Vec::with_capacity(28);
-    msg.extend_from_slice(&now_ms.to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&roll.to_le_bytes());
     msg.extend_from_slice(&pitch.to_le_bytes());
     msg.extend_from_slice(&yaw.to_le_bytes());
@@ -419,7 +428,7 @@ pub(crate) fn camera_information_packet_for_component(
         | CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM;
 
     let mut msg = Vec::with_capacity(235);
-    msg.extend_from_slice(&(Utc::now().timestamp_millis().max(0) as u32).to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&0x010100FFu32.to_le_bytes());
     msg.extend_from_slice(&2.8f32.to_le_bytes());
     msg.extend_from_slice(&6.4f32.to_le_bytes());
@@ -519,7 +528,7 @@ pub(crate) fn mount_orientation_packet_for_component(
     absolute_yaw_deg: f32,
 ) -> Vec<u8> {
     let mut msg = Vec::with_capacity(20);
-    msg.extend_from_slice(&(Utc::now().timestamp_millis().max(0) as u32).to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&roll_deg.to_le_bytes());
     msg.extend_from_slice(&pitch_deg.to_le_bytes());
     msg.extend_from_slice(&relative_yaw_deg.to_le_bytes());
@@ -545,7 +554,7 @@ pub(crate) fn camera_fov_status_packet_for_component(
 ) -> Vec<u8> {
     let q = attitude_quaternion(roll_deg, pitch_deg, yaw_deg);
     let mut msg = Vec::with_capacity(53);
-    msg.extend_from_slice(&(Utc::now().timestamp_millis().max(0) as u32).to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&((lat_camera_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((lon_camera_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((alt_camera_msl_m * 1000.0).round() as i32).to_le_bytes());
@@ -630,7 +639,7 @@ pub(crate) fn gimbal_manager_information_packet(system_id: u8) -> Vec<u8> {
     let crc_extra = calculate_crc_extra("GIMBAL_MANAGER_INFORMATION", &fields);
 
     let mut msg = Vec::with_capacity(33);
-    msg.extend_from_slice(&(Utc::now().timestamp_millis().max(0) as u32).to_le_bytes());
+    msg.extend_from_slice(&time_boot_ms().to_le_bytes());
     msg.extend_from_slice(&GIMBAL_MANAGER_CAP_FLAGS_BASIC_PITCH_YAW.to_le_bytes());
     msg.extend_from_slice(&0f32.to_le_bytes());
     msg.extend_from_slice(&0f32.to_le_bytes());
