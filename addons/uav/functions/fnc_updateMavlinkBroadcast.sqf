@@ -39,6 +39,8 @@ _uav setVariable ["armatak_uav_mavlink_broadcasting", true, true];
 private _mavlinkAddress = player getVariable [QEGVAR(client,mavlink_address), ""];
 if (_mavlinkAddress isEqualTo "") exitWith {};
 
+// alt: above sea level (MAVLink alt is MSL); rel_alt: above the ground
+// under the UAV. alt - rel_alt is the ground height, used for home.
 private _pos = [_uav] call EFUNC(client,extractClientPosition);
 private _relAlt = ((getPosATL _uav) select 2) max 0;
 if (isNil {_uav getVariable "armatak_uas_home_atl"}) then {
@@ -70,7 +72,8 @@ private _hfov = _uav getVariable ["armatak_uas_fov", 60];
 private _vfov = _uav getVariable ["armatak_uas_vfov", (_hfov * 0.5625)];
 private _imageLat = _pos select 1;
 private _imageLon = _pos select 2;
-private _imageAlt = _pos select 3;
+// Without a camera point: the ground under the UAV, above sea level.
+private _imageAlt = (_pos select 3) - _relAlt;
 private _cameraData = [_uav, "turret"] call armatak_fnc_extract_uas_camera_data;
 private _uavControl = UAVControl _uav;
 private _controlledTurretPath = _uavControl param [1, []];
