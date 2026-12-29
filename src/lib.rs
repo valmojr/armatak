@@ -2,6 +2,7 @@ use arma_rs::{arma, Extension, Group};
 use rustls::crypto::aws_lc_rs;
 mod mdns;
 mod r2t;
+mod r2t_stream;
 mod structs;
 mod tcp;
 mod tests;
