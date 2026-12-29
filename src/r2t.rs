@@ -1,3 +1,14 @@
+//! On-demand diagnostic readback of engine render-to-texture (R2T) surfaces.
+//!
+//! Written against the engine enumeration fixed in Arma 3 2.22.154258
+//! (PROFILING branch), where `RVExtensionGGetR2TTexture` returns the live
+//! texture. Nothing here runs unless `uas:r2t_list` or `uas:r2t_read` is called.
+//! Each call takes the engine graphics lock once, enumerates, and (for a read)
+//! copies to a staging texture and maps it with a blocking `D3D11_MAP_READ`
+//! before releasing the lock.
+
+use std::time::Instant;
+
 /// Engine sentinel for "never rendered".
 pub(crate) const FRAME_NEVER: u32 = u32::MAX;
 /// Largest edge accepted for a readback.
@@ -193,6 +204,9 @@ pub(crate) mod d3d {
     /// Serializes commands so the callback statics have one owner at a time.
     static CALL: Mutex<()> = Mutex::new(());
     static LISTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    type ReadEntry = (u32, Result<Readback, String>);
+    static READS: Mutex<Vec<ReadEntry>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<usize> = Mutex::new(0);
 
     /// Engine graphics lock; vtable slot 0 releases it.
     pub(crate) struct Guard(pub(crate) *mut c_void);
@@ -279,6 +293,118 @@ pub(crate) mod d3d {
         });
     }
 
+    unsafe extern "system" fn on_read(
+        texture: *mut c_void,
+        _srv: *mut c_void,
+        _rtv: *mut c_void,
+        _width: u32,
+        _height: u32,
+        frame: u32,
+        _name: *const c_char,
+    ) {
+        let _ = std::panic::catch_unwind(|| {
+            let Ok(mut seen) = SEEN.lock() else { return };
+            *seen += 1;
+            if *seen > MAX_MATCHES {
+                return;
+            }
+            drop(seen);
+            let result = read(texture);
+            if let Ok(mut reads) = READS.lock() {
+                reads.push((frame, result));
+            }
+        });
+    }
+
+    /// GetDesc, optional MSAA resolve, staging copy and blocking map.
+    unsafe fn read(raw: *mut c_void) -> Result<Readback, String> {
+        let start = Instant::now();
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw).ok_or("ERR_NULL_TEXTURE")?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let format = desc.Format.0;
+        let samples = desc.SampleDesc.Count;
+        let (layout, typed) = classify_format(format)
+            .ok_or_else(|| format!("ERR_UNSUPPORTED_FORMAT fmt={format}"))?;
+        if desc.Width == 0 || desc.Height == 0 || desc.Width > MAX_EDGE || desc.Height > MAX_EDGE {
+            return Err(format!("ERR_BAD_SIZE {}x{}", desc.Width, desc.Height));
+        }
+        let device = texture
+            .GetDevice()
+            .map_err(|e| format!("ERR_GET_DEVICE {e}"))?;
+        let context = device
+            .GetImmediateContext()
+            .map_err(|e| format!("ERR_GET_CONTEXT {e}"))?;
+
+        // Resolve multisampled surfaces into a single-sample texture first.
+        let mut source = texture.clone();
+        if samples > 1 {
+            let mut rdesc = desc;
+            rdesc.MipLevels = 1;
+            rdesc.ArraySize = 1;
+            rdesc.SampleDesc = DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            };
+            rdesc.Usage = D3D11_USAGE_DEFAULT;
+            rdesc.BindFlags = 0;
+            rdesc.CPUAccessFlags = 0;
+            rdesc.MiscFlags = 0;
+            let mut resolved = None;
+            device
+                .CreateTexture2D(&rdesc, None, Some(&mut resolved))
+                .map_err(|e| format!("ERR_CREATE_RESOLVE {e}"))?;
+            let resolved = resolved.ok_or("ERR_CREATE_RESOLVE_NULL")?;
+            context.ResolveSubresource(&resolved, 0, &source, 0, DXGI_FORMAT(typed));
+            source = resolved;
+            desc = rdesc;
+        }
+
+        let mut sdesc = desc;
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        sdesc.MiscFlags = 0;
+        let mut staging = None;
+        device
+            .CreateTexture2D(&sdesc, None, Some(&mut staging))
+            .map_err(|e| format!("ERR_CREATE_STAGING {e}"))?;
+        let staging = staging.ok_or("ERR_CREATE_STAGING_NULL")?;
+        context.CopyResource(&staging, &source);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("ERR_MAP {e}"))?;
+        let row = desc.Width as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || pitch < row {
+            context.Unmap(&staging, 0);
+            return Err(format!("ERR_BAD_MAPPING pitch={pitch}"));
+        }
+        let mut bgra = Vec::with_capacity(row * desc.Height as usize);
+        for y in 0..desc.Height as usize {
+            let line = (mapped.pData as *const u8).add(y * pitch);
+            bgra.extend_from_slice(std::slice::from_raw_parts(line, row));
+        }
+        context.Unmap(&staging, 0);
+        let gpu_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        if layout == Layout::Rgba {
+            for p in bgra.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+        }
+        Ok(Readback {
+            width: desc.Width,
+            height: desc.Height,
+            format,
+            samples,
+            gpu_ms,
+            bgra,
+        })
+    }
+
     pub fn list() -> Result<Vec<String>, String> {
         let _call = CALL.lock().map_err(|_| "ERR_BUSY")?;
         LISTED.lock().map_err(|_| "ERR_STATE")?.clear();
@@ -286,6 +412,18 @@ pub(crate) mod d3d {
         Ok(std::mem::take(
             &mut *LISTED.lock().map_err(|_| "ERR_STATE")?,
         ))
+    }
+
+    /// All matches read (at most `MAX_MATCHES`) and the total enumerated.
+    pub fn read_named(name: &str) -> Result<(Vec<ReadEntry>, usize), String> {
+        let _call = CALL.lock().map_err(|_| "ERR_BUSY")?;
+        let cname = std::ffi::CString::new(name).map_err(|_| "ERR_INVALID_NAME")?;
+        READS.lock().map_err(|_| "ERR_STATE")?.clear();
+        *SEEN.lock().map_err(|_| "ERR_STATE")? = 0;
+        unsafe { enumerate(Some(&cname), on_read)? };
+        let reads = std::mem::take(&mut *READS.lock().map_err(|_| "ERR_STATE")?);
+        let seen = *SEEN.lock().map_err(|_| "ERR_STATE")?;
+        Ok((reads, seen))
     }
 }
 
@@ -323,6 +461,93 @@ fn truncate_reply(mut reply: String) -> String {
     }
     reply
 }
+
+/// `uas:r2t_read [name, path]`: read one texture and write a BMP inside
+/// `%TEMP%\armatak-r2t-v2`: `<name>.bmp` for an empty path, else the
+/// relative path given (see `output_path`).
+pub fn r2t_read(name: String, path: String) -> String {
+    let result = std::panic::catch_unwind(|| read_command(&name, &path))
+        .unwrap_or_else(|_| "ERR_PANIC".into());
+    log::info!("uas:r2t_read {name} -> {result}");
+    result
+}
+
+fn read_command(name: &str, path: &str) -> String {
+    if !valid_name(name) {
+        return "ERR_INVALID_NAME".into();
+    }
+    let path = match output_path(name, path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let start = Instant::now();
+    #[cfg(windows)]
+    let outcome = d3d::read_named(name);
+    #[cfg(not(windows))]
+    let outcome: Result<(Vec<(u32, Result<Readback, String>)>, usize), String> =
+        Err("ERR_UNSUPPORTED_PLATFORM".into());
+    let (reads, seen) = match outcome {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let lock_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if reads.is_empty() {
+        return format!("ERR_TEXTURE_NOT_FOUND name={name}");
+    }
+
+    let candidates: Vec<String> = reads
+        .iter()
+        .map(|(frame, r)| match r {
+            Ok(rb) => format!("{}:{:.2}", frame_text(*frame), stats(&rb.bgra).mean),
+            Err(e) => format!("{}:{}", frame_text(*frame), e),
+        })
+        .collect();
+    let ok: Vec<(u32, &Readback)> = reads
+        .iter()
+        .filter_map(|(f, r)| r.as_ref().ok().map(|rb| (*f, rb)))
+        .collect();
+    let Some(index) = best_match(&ok) else {
+        // Every match failed; report the first error.
+        let error = reads
+            .iter()
+            .find_map(|(_, r)| r.as_ref().err())
+            .cloned()
+            .unwrap_or_default();
+        return format!("{error} name={name} matches={seen}");
+    };
+    let (frame, rb) = ok[index];
+    let s = stats(&rb.bgra);
+
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let written = std::fs::write(&path, encode_bmp(rb.width, rb.height, &rb.bgra));
+    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let file = match written {
+        Ok(()) => path.display().to_string(),
+        Err(e) => format!("WRITE_FAILED({e})"),
+    };
+    format!(
+        "OK name={name} w={} h={} frame={} fmt={}({}) samples={} mean={:.2} max={} nonblack={}/{} gpu_ms={:.2} lock_ms={:.2} total_ms={:.2} matches={} candidates=[{}] file={}",
+        rb.width,
+        rb.height,
+        frame_text(frame),
+        rb.format,
+        format_name(rb.format),
+        rb.samples,
+        s.mean,
+        s.max,
+        s.nonblack,
+        s.total,
+        rb.gpu_ms,
+        lock_ms,
+        total_ms,
+        seen,
+        candidates.join(","),
+        file
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +621,26 @@ mod tests {
         assert_eq!(truncate_reply("OK".into()), "OK");
         let long = truncate_reply("x".repeat(9000));
         assert!(long.len() < 8100 && long.ends_with("armatak.log)"));
+    }
+
+    #[test]
+    fn invalid_input_is_rejected_before_engine_calls() {
+        assert_eq!(read_command("bad name", ""), "ERR_INVALID_NAME");
+        assert_eq!(read_command("ok", "x.png"), "ERR_PATH_MUST_END_IN_BMP");
+        assert_eq!(read_command("ok", "../x.bmp"), "ERR_PATH_OUTSIDE_TEMP");
+    }
+
+    /// Off Windows, or without the game's R2T exports (tests), the commands
+    /// answer an error and write nothing.
+    #[test]
+    fn commands_answer_without_the_engine() {
+        let no_engine = if cfg!(windows) {
+            "ERR_R2T_API_UNAVAILABLE"
+        } else {
+            "ERR_UNSUPPORTED_PLATFORM"
+        };
+        assert_eq!(r2t_list(), no_engine);
+        assert_eq!(r2t_read("ok".into(), "probe-none.bmp".into()), no_engine);
+        assert!(!output_path("ok", "probe-none.bmp").unwrap().exists());
     }
 }

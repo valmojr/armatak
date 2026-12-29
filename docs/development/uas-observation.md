@@ -85,5 +85,23 @@ Controlled matching-name test at 23:31:53: capture of `armatakprobe` returned `S
 
 Repeat at 23:35:54: the operator reported the picture was visible, but the capture returned `frame=4294967295` and `nonblack=0/4194304`. The current implementation ignores the shader-resource and render-target views returned by the callback, and maps subresource 0. Whether those views refer to different resources or a different subresource must be inspected; this is a hypothesis, not an established cause. A controlled D3D readback test remains necessary.
 
+### R2T readback v2 (engine 2.22.154258, PROFILING)
+
+The earlier black frames and `frame=4294967295` were an engine bug: `RVExtensionGGetR2TTexture` only enumerated idle textures, so an active R2T was never returned and the same-name entries that did appear had never been written. Bohemia fixed the enumeration in 2.22.154258 (PROFILING branch). `uas:list_render_textures` and `uas:capture_render_texture` were replaced by:
+
+- `uas:r2t_list`: under one `RVExtensionGLock`, enumerates every texture and returns `OK count=N | name WxH frame=F fmt=D(NAME) samples=S mips=M ptr=P | ...` (`frame=never` is the `0xFFFFFFFF` sentinel).
+- `uas:r2t_read [name, path]`: under one lock, for each match (up to four), runs `GetDesc`, resolves MSAA if needed, copies to a `D3D11_USAGE_STAGING` texture and runs `Map(D3D11_MAP_READ, 0)`, a blocking map that honours `RowPitch`. It writes the most recently rendered match as a 32-bit BMP and returns `OK name= w= h= frame= fmt= samples= mean= max= nonblack= gpu_ms= lock_ms= total_ms= matches= candidates=[frame:mean,...] file=`. `mean` is the Rec.601 mean luma (0 to 255). The BMP is always written inside `%TEMP%\armatak-r2t-v2`: an empty `path` writes `<name>.bmp`, and any other `path` must be relative, made of plain names (no `..`, root or drive), and end in `.bmp` (else `ERR_PATH_OUTSIDE_TEMP` or `ERR_PATH_MUST_END_IN_BMP`). R8G8B8A8 and B8G8R8A8/X8 (TYPELESS, UNORM and SRGB) are supported. Any other format returns `ERR_UNSUPPORTED_FORMAT fmt=N`.
+
+Both commands run only when called. Results are also logged to `armatak.log`.
+
+In-game validation on 2.22.0.154258: `uas:r2t_read` read a scripted R2T at mean 122 (camera aimed at the ground) and 207 (aimed at the sky), and `avterminalpip0` / `avterminalpip1` with the UAV terminal open at mean 145 and 133. All four images were inspected and show the expected views. Costs measured:
+
+| Case | `gpu_ms` | `lock_ms` | Game fps |
+|---|---|---|---|
+| Scripted R2T only | 2.2 | 2.9 to 3.4 | not recorded |
+| UAV terminal open | 7 to 9 | 30 to 36 | about 6 to 18 |
+
+A blocking read on the game thread is therefore unsuitable for video.
+
 
 The Windows x64 release DLL and four HEMTT development PBOs built successfully. HEMTT handed off to Steam. The Arma 3 launcher opened, and no game mission was observed. The workspace-wide formatting and strict Clippy gates have outstanding baseline findings. Cargo LLVM coverage is pending on a host with the instrumentation tool installed.
