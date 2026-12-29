@@ -71,13 +71,22 @@ private _yaw = ((getDir _uav) + _gridNorth + 360) mod 360;
 private _pitch = asin (((_dir select 2) max -1) min 1);
 private _right = _dir vectorCrossProduct _up;
 private _roll = (-(_right select 2)) atan2 (_up select 2);
+// Ground velocity, true north, east, down.
+private _vel = velocity _uav;
+private _velNed = [
+	((_vel select 1) * cos _gridNorth) - ((_vel select 0) * sin _gridNorth),
+	((_vel select 0) * cos _gridNorth) + ((_vel select 1) * sin _gridNorth),
+	-(_vel select 2)
+];
 private _uavType = if (_uav isKindOf "Plane") then {1} else {[2, 3] select (_uav isKindOf "Helicopter")};
 private _armed = _uav getVariable ["armatak_uas_armed", isEngineOn _uav];
 if !(isEngineOn _uav) then {
 	_armed = false;
 	_uav setVariable ["armatak_uas_armed", false, true];
 };
-private _groundSpeed = abs (_pos select 6);
+// Horizontal speed over the ground (extractClientPosition gives the scalar
+// speed along the body).
+private _groundSpeed = vectorMagnitude [_vel select 0, _vel select 1, 0];
 private _landed = (_relAlt <= 1.5) && {_groundSpeed <= 0.5};
 private _batteryRemaining = round ((((fuel _uav) max 0) min 1) * 100);
 
@@ -126,7 +135,7 @@ private _systemPayload = [
 	_pos select 3,
 	_relAlt,
 	_yaw,
-	_pos select 6,
+	_groundSpeed,
 	_roll,
 	_pitch,
 	_yaw,
@@ -165,5 +174,7 @@ _systemPayload pushBack ([[0, 0, 0], [R2T_OUT_W, R2T_OUT_H, R2T_FPS]] select _st
 	};
 	_systemPayload pushBack _block;
 } forEach ["driver", "turret"];
+// Ground velocity [north, east, down], m/s, true north.
+_systemPayload pushBack _velNed;
 
 "armatak" callExtension ["uas:send_uas_system", [_systemPayload]];
