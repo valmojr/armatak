@@ -3948,4 +3948,136 @@ mod net_tests {
         assert!(t.elapsed() < STOP_WAIT + Duration::from_millis(250));
         assert_eq!(field(&reply, "state"), "stopped");
     }
+
+    fn read_back_mean(url: &str) -> Option<f64> {
+        let out = Command::new(ffmpeg_program())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                url,
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ])
+            .output()
+            .ok()?;
+        (!out.stdout.is_empty())
+            .then(|| out.stdout.iter().map(|&b| b as f64).sum::<f64>() / out.stdout.len() as f64)
+    }
+
+    fn start_mediamtx(exe: &str, port: u16, dir: &std::path::Path) -> Child {
+        let yml = dir.join("mediamtx-test.yml");
+        std::fs::write(
+            &yml,
+            format!(
+                "logLevel: warn\nreadTimeout: 3s\nrtspTransports: [tcp]\nrtspAddress: 127.0.0.1:{port}\nrtmp: false\nhls: false\nwebrtc: false\nsrt: false\nmoq: false\npaths:\n  all_others:\n"
+            ),
+        )
+        .unwrap();
+        Command::new(exe)
+            .arg(&yml)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mediamtx")
+    }
+
+    /// One decoded frame as 8-bit gray; the caller checks the byte count
+    /// against the expected size.
+    fn read_back_gray(url: &str) -> Option<Vec<u8>> {
+        let out = Command::new(ffmpeg_program())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                url,
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ])
+            .output()
+            .ok()?;
+        (!out.stdout.is_empty()).then_some(out.stdout)
+    }
+
+    /// A round object rendered into a square texture with a 16:9 projection,
+    /// published at 1024x576, encoded with x264, served and decoded again, is
+    /// still round and still 1024x576. Needs ARMATAK_TEST_MEDIAMTX.
+    #[test]
+    #[ignore]
+    fn circle_stays_round_through_rtsp() {
+        let exe = std::env::var("ARMATAK_TEST_MEDIAMTX").expect("ARMATAK_TEST_MEDIAMTX");
+        let port = free_port();
+        let url = format!("rtsp://127.0.0.1:{port}/circle");
+        let dir = std::env::temp_dir().join(format!("armatak-mtx-{port}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut server = start_mediamtx(&exe, port, &dir);
+        std::thread::sleep(Duration::from_millis(800));
+        let mut sh = Shared::new("circle".into(), 15, Mode::Publish, url.clone());
+        sh.out_size = Some((1024, 576));
+        sh.stall_ms.store(600_000, Ordering::Relaxed);
+        let sh = Arc::new(sh);
+        let enc = start_encoder(&sh);
+        let r = 150.0;
+        let src = super::tests::ellipse_frame(1024, 1024, r, r * 1024.0 / 576.0);
+        let send = |id: &mut u32| {
+            *id += 1;
+            lock(&sh.status).last_tick = Some(Instant::now());
+            sh.mailbox.put(Frame {
+                width: src.width,
+                height: src.height,
+                layout: Layout::Rgba,
+                frame_id: *id,
+                data: src.data.clone(),
+                meta: None,
+            });
+            std::thread::sleep(Duration::from_millis(66));
+        };
+        let mut id = 0;
+        let up = Instant::now();
+        while field(&sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            send(&mut id);
+        }
+        let reader = {
+            let url = url.clone();
+            std::thread::spawn(move || read_back_gray(&url))
+        };
+        while !reader.is_finished() && up.elapsed() < Duration::from_secs(40) {
+            send(&mut id);
+        }
+        let gray = reader.join().unwrap().expect("read back a frame");
+        let st = sh.render();
+        stop(&sh, enc);
+        let _ = server.kill();
+        let _ = server.wait();
+        println!("RTSP circle status: {st}");
+        assert_eq!(field(&st, "out"), "1024x576", "{st}");
+        assert_eq!(gray.len(), 1024 * 576, "decoded frame is not 1024x576");
+        let (bw, bh) = super::tests::blob_extent(&gray, 1024, 576, 1);
+        println!(
+            "RTSP circle decoded 1024x576: w={bw:.2} h={bh:.2} ratio={:.4}",
+            bw / bh
+        );
+        assert!((bw / bh - 1.0).abs() < 0.03, "w={bw} h={bh}");
+        assert!(
+            (bw - 2.0 * r).abs() < 6.0 && (bh - 2.0 * r).abs() < 6.0,
+            "w={bw} h={bh}"
+        );
+    }
 }
