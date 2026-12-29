@@ -177,4 +177,34 @@ mod tests {
         let not_flv = b"FLX\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00";
         assert!(FlvReader::default().next_frame(&mut &not_flv[..]).is_err());
     }
+
+    /// An end-of-sequence tag (AVC packet type 2) is skipped.
+    #[test]
+    fn end_of_sequence_tags_are_skipped() {
+        let inter = [0x27, 1, 0, 0, 0, 0, 0, 0, 1, 0x41];
+        let bytes = stream(&[tag(9, 10, &[0x17, 2, 0, 0, 0]), tag(9, 20, &inter)]);
+        let frame = FlvReader::default().next_frame(&mut &bytes[..]).unwrap().unwrap();
+        assert_eq!(frame.timestamp_ms, 20);
+        assert_eq!(frame.annex_b, [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41]);
+    }
+
+    /// A read error other than the end of the stream is passed on.
+    #[test]
+    fn read_errors_are_passed_on() {
+        struct Broken(Vec<u8>);
+        impl Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "pipe closed"));
+                }
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let mut r = Broken(stream(&[]));
+        let e = FlvReader::default().next_frame(&mut r).err().expect("error");
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    }
 }

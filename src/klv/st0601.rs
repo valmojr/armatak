@@ -418,6 +418,12 @@ mod tests {
         assert_eq!(unsigned(-2_000.0, -900.0, 19000.0, 2), [0x00, 0x00]);
         assert_eq!(unsigned(200.0, 0.0, 180.0, 2), [0xFF, 0xFF]);
         assert_eq!(unsigned(wrap_360(-90.0), 0.0, 360.0, 2), unsigned(270.0, 0.0, 360.0, 2));
+        // Without the error value, out of range clamps to the end of the range.
+        assert_eq!(signed(25.0, 20.0, 2, false), [0x7F, 0xFF]);
+        assert_eq!(signed(-25.0, 20.0, 2, false), [0x80, 0x01]);
+        assert_eq!(signed(f64::NAN, 20.0, 2, false), [0x80, 0x00]);
+        // A tiny negative angle wraps to 0, not to 360.
+        assert_eq!(wrap_360(-1e-14), 0.0);
     }
 
     #[test]
@@ -508,6 +514,19 @@ mod tests {
             assert!(tags.contains(&t), "full corner tag {t} missing");
         }
         assert!(!tags.contains(&75) && !tags.contains(&78));
+    }
+
+    /// A corner farther than 0.075 degrees from the centre: no offset
+    /// corners, only the full ones.
+    #[test]
+    fn far_corners_send_only_full_corners() {
+        let mut meta = full_metadata();
+        if let Some(c) = meta.corners.as_mut() {
+            c[2] = LatLon { lat_deg: 39.7, lon_deg: 25.3 };
+        }
+        let tags: Vec<u8> = parse(&encode(&meta)).iter().map(|(t, _)| *t).collect();
+        assert!((26..=33).all(|t| !tags.contains(&t)), "{tags:?}");
+        assert!((82..=89).all(|t| tags.contains(&t)), "{tags:?}");
     }
 
     #[test]

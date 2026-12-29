@@ -285,6 +285,14 @@ pub(crate) mod tests {
         assert!(close(mid.lat_deg, lat, 1e-12) && close(mid.lon_deg, lon, 1e-12));
         assert!(MapTransform::from_samples(&[30720.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_err());
         assert!(MapTransform::from_samples(&[1.0, 2.0]).is_err());
+        // A size that is not positive, or a value that is not finite.
+        let good = [30720.0, 39.7, 25.0, 39.7, 25.5, 40.1, 25.0];
+        for (i, bad) in [(0, 0.0), (0, -1.0), (0, f64::NAN), (3, f64::INFINITY), (6, f64::NAN)] {
+            let mut v = good;
+            v[i] = bad;
+            assert_eq!(MapTransform::from_samples(&v).err().as_deref(), Some("ERR_INVALID_TRANSFORM"), "{v:?}");
+        }
+        assert!(MapTransform::from_samples(&good).is_ok());
     }
 
     #[test]
