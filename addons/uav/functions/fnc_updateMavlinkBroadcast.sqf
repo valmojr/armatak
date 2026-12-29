@@ -91,9 +91,16 @@ private _imageLon = _pos select 2;
 // Without a camera point: the ground under the UAV, above sea level.
 private _imageAlt = (_pos select 3) - _relAlt;
 private _cameraData = [_uav, "turret"] call armatak_fnc_extract_uas_camera_data;
-private _uavControl = UAVControl _uav;
-private _controlledTurretPath = _uavControl param [1, []];
-private _hasTurretCamera = ((_controlledTurretPath isEqualType []) && {_controlledTurretPath isNotEqualTo []}) || {(allTurrets _uav) isNotEqualTo []};
+// The camera sources as the stream renders them; a UAV without a turret
+// camera announces only the driver camera.
+private _streaming = GVAR(camActive) && {GVAR(camUav) isEqualTo _uav};
+private _sources = if (_streaming) then {GVAR(camSources)} else {
+	if (isNil {_uav getVariable QGVAR(camSources)}) then {
+		_uav setVariable [QGVAR(camSources), [_uav] call FUNC(cameraSources)];
+	};
+	_uav getVariable [QGVAR(camSources), createHashMap]
+};
+private _hasTurretCamera = "turret" in _sources;
 
 if (_cameraData isEqualType [] && {(count _cameraData) >= 6}) then {
 	_gimbalYaw = ((_cameraData param [0, getDir _uav]) + _gridNorth + 360) mod 360;
@@ -137,5 +144,26 @@ private _systemPayload = [
 	parseNumber _hasTurretCamera,
 	_batteryRemaining
 ];
+
+// After the 26 fields: the picture format and one block per camera
+// (fnc_cameraMavlink), so each MAVLink camera component reports its own
+// camera. A camera's own path is announced once its session delivers;
+// until then (and when this UAV is not published here) its URI is "",
+// which falls back to the UAV's video URL above.
+private _cameraUri = {
+	params ["_source"];
+	if (!_streaming || {!GVAR(camMirror)}) exitWith {""};
+	private _view = GVAR(camViews) getOrDefault [_source, createHashMap];
+	if ((GVAR(camStates) getOrDefault [_view getOrDefault ["key", ""], ""]) isNotEqualTo "running") exitWith {""};
+	([_view get "url"] call FUNC(videoUrlInfo)) select 2
+};
+_systemPayload pushBack ([[0, 0, 0], [R2T_OUT_W, R2T_OUT_H, R2T_FPS]] select _streaming);
+{
+	private _block = [_uav, _x, _sources, [_x] call _cameraUri] call FUNC(cameraMavlink);
+	if (_block isNotEqualTo []) then {
+		_block set [2, ((_block select 2) + _gridNorth + 360) mod 360];
+	};
+	_systemPayload pushBack _block;
+} forEach ["driver", "turret"];
 
 "armatak" callExtension ["uas:send_uas_system", [_systemPayload]];

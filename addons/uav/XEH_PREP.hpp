@@ -17,3 +17,4 @@ PREP(checkCameraTexture);
 PREP(cameraSources);
 PREP(cameraPose);
 PREP(cameraUrl);
+PREP(cameraMavlink);
