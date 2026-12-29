@@ -4917,4 +4917,237 @@ mod klv_net_tests {
         assert!(units.windows(2).all(|w| w[1].0 > w[0].0), "PTS not increasing");
         assert!(units.iter().all(|u| u.1 <= utc_now_us()));
     }
+
+    /// A second publisher on the rig's server, at `path`.
+    fn session_on(rig: &Rig, path: &str, mirror: bool) -> Arc<Shared> {
+        let mut sh = Shared::new(
+            path.into(),
+            15,
+            Mode::Publish,
+            format!("rtsp://127.0.0.1:{}/{path}", rig.rtsp),
+        );
+        sh.out_size = Some((W, H));
+        sh.stall_ms.store(1000, Ordering::Relaxed);
+        sh.mirror = mirror;
+        sh.klv = Some(KlvConfig {
+            srt_port: rig.srt,
+            map: crate::klv::frame::tests::altis(),
+            labels: labels(),
+        });
+        Arc::new(sh)
+    }
+
+    /// Waits until the server answers DESCRIBE for `path` with 200: the
+    /// session reports running when ffmpeg is up, a moment before the
+    /// server has the path.
+    fn wait_path(port: u16, path: &str, limit: Duration) {
+        let up = Instant::now();
+        loop {
+            let ok = TcpStream::connect(("127.0.0.1", port)).ok().and_then(|mut s| {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+                s.write_all(format!("DESCRIBE rtsp://127.0.0.1:{port}/{path} RTSP/1.0\r\nCSeq: 1\r\n\r\n").as_bytes())
+                    .ok()?;
+                let mut head = [0u8; 64];
+                let n = s.read(&mut head).ok()?;
+                Some(String::from_utf8_lossy(&head[..n]).starts_with("RTSP/1.0 200"))
+            });
+            if ok == Some(true) {
+                return;
+            }
+            assert!(up.elapsed() < limit, "path {path} not published");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Metadata whose heading tells the camera: class 1 driver, 5 turret.
+    fn camera_meta(class: u32) -> Arc<FrameMeta> {
+        let mut m = crate::klv::frame::tests::sample();
+        let h = (class as f64 * 45.0).to_radians();
+        m.platform_dir = [h.sin(), h.cos(), 0.0];
+        m.utc_us = utc_now_us();
+        Arc::new(m)
+    }
+
+    /// A reader that decodes `secs` of the stream and records, per frame,
+    /// its mean gray level and when it arrived. It never reconnects: a
+    /// dropped session ends it early. The handle gives whether it ended
+    /// cleanly.
+    #[allow(clippy::type_complexity)]
+    fn gray_reader(url: String, secs: u32) -> (Arc<Mutex<Vec<(Instant, f64)>>>, std::thread::JoinHandle<bool>) {
+        let grays: Arc<Mutex<Vec<(Instant, f64)>>> = Arc::default();
+        let out = Arc::clone(&grays);
+        let handle = std::thread::spawn(move || {
+            let mut child = Command::new(ffmpeg_program())
+                .args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", &url])
+                .args(["-t", &secs.to_string(), "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("ffmpeg reader");
+            let mut stdout = child.stdout.take().unwrap();
+            let frame = (W * H) as usize;
+            let mut buf = vec![0u8; frame];
+            // Ends at the end of the stream; a whole stream ends between frames.
+            let whole = loop {
+                match stdout.read_exact(&mut buf) {
+                    Ok(()) => {
+                        let mean = buf.iter().map(|&b| b as f64).sum::<f64>() / frame as f64;
+                        lock(&out).push((Instant::now(), mean));
+                    }
+                    Err(e) => break e.kind() == std::io::ErrorKind::UnexpectedEof,
+                }
+            };
+            child.wait().map(|s| s.success()).unwrap_or(false) && whole
+        });
+        (grays, handle)
+    }
+
+    /// The mod's layout for a UAV with a turret: a driver and a turret
+    /// session, each on its own path, and the old path as a mirror that
+    /// follows the player's seat. One reader on each path; halfway through,
+    /// the mirror switches from the driver to the turret.
+    /// - The driver and turret readers see only their own camera, picture
+    ///   and KLV, and are not disturbed by the switch.
+    /// - The mirror's reader stays connected and changes from the driver's
+    ///   picture and KLV to the turret's.
+    /// - Every path keeps one ffmpeg; each KLV unit is valid and its camera
+    ///   matches the picture of its path at that time.
+    #[test]
+    #[ignore]
+    fn mirror_switch_keeps_every_reader() {
+        let rig = Rig::new("camdrv");
+        let drv = Arc::clone(&rig.sh);
+        let tur = session_on(&rig, "camtur", false);
+        let base = session_on(&rig, "cambase", true);
+        let encoders: Vec<_> = [&drv, &tur, &base].iter().map(|s| start_encoder(s)).collect();
+        lock(&drv.mirrors).push(Arc::clone(&base));
+
+        // The game: both cameras at 15 fps, the mirror ticked every frame.
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (drv, tur, base, feeding) = (Arc::clone(&drv), Arc::clone(&tur), Arc::clone(&base), Arc::clone(&feeding));
+            std::thread::spawn(move || {
+                let mut id = 0u32;
+                let pics: Vec<Vec<u8>> = [60u8, 200u8].iter().map(|&g| [g, g, g, 255].repeat((W * H) as usize)).collect();
+                while feeding.load(Ordering::Relaxed) {
+                    id += 1;
+                    for (sh, pic, class) in [(&drv, &pics[0], 1u32), (&tur, &pics[1], 5u32)] {
+                        lock(&sh.status).last_tick = Some(Instant::now());
+                        sh.mailbox.put(Frame {
+                            width: W,
+                            height: H,
+                            layout: Layout::Bgra,
+                            frame_id: id,
+                            data: pic.clone(),
+                            meta: Some(camera_meta(class)),
+                        });
+                    }
+                    lock(&base.status).last_tick = Some(Instant::now());
+                    std::thread::sleep(Duration::from_millis(66));
+                }
+            })
+        };
+        let up = Instant::now();
+        while [&drv, &tur, &base].iter().any(|s| field(&s.render(), "state") != "running") {
+            assert!(up.elapsed() < Duration::from_secs(20), "not running: {} | {} | {}", drv.render(), tur.render(), base.render());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for path in ["camdrv", "camtur", "cambase"] {
+            wait_path(rig.rtsp, path, Duration::from_secs(20));
+        }
+
+        let opened = Instant::now();
+        let reader = |path: &str| gray_reader(format!("rtsp://127.0.0.1:{}/{path}", rig.rtsp), 12);
+        let ((s_drv, r_drv), (s_tur, r_tur), (s_base, r_base)) = (reader("camdrv"), reader("camtur"), reader("cambase"));
+        // Every reader is receiving before the switch.
+        while [&s_drv, &s_tur, &s_base].iter().any(|s| lock(s).len() < 45) {
+            assert!(
+                opened.elapsed() < Duration::from_secs(30),
+                "readers did not start: {} {} {} frames\n{}\n{}\n{}",
+                lock(&s_drv).len(),
+                lock(&s_tur).len(),
+                lock(&s_base).len(),
+                drv.render(),
+                tur.render(),
+                base.render()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let first_frame = |s: &Arc<Mutex<Vec<(Instant, f64)>>>| lock(s)[0].0.duration_since(opened).as_secs_f64();
+        eprintln!(
+            "first frames after {:.1} / {:.1} / {:.1} s",
+            first_frame(&s_drv),
+            first_frame(&s_tur),
+            first_frame(&s_base)
+        );
+        let klv_base = {
+            let port = rig.rtsp;
+            std::thread::spawn(move || rtsp_rtp(port, "cambase", 8.0))
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        // The player changes seat: what the mod's follow command does.
+        lock(&drv.mirrors).retain(|m| !Arc::ptr_eq(m, &base));
+        lock(&tur.mirrors).push(Arc::clone(&base));
+        let switched_at = Instant::now();
+        let ok_drv = r_drv.join().unwrap();
+        let ok_tur = r_tur.join().unwrap();
+        let ok_base = r_base.join().unwrap();
+        let (sdp, _, tracks) = klv_base.join().unwrap();
+        let grays = |s: &Arc<Mutex<Vec<(Instant, f64)>>>| lock(s).iter().map(|(_, g)| *g).collect::<Vec<f64>>();
+        let (g_drv, g_tur, g_base) = (grays(&s_drv), grays(&s_tur), grays(&s_base));
+        let base_after_switch = lock(&s_base).iter().filter(|(t, _)| *t > switched_at).count();
+        eprintln!("mirror reader: {base_after_switch} frames after the switch");
+        feeding.store(false, Ordering::Relaxed);
+        feeder.join().unwrap();
+        let finals: Vec<String> = [&drv, &tur, &base].iter().map(|s| s.render()).collect();
+        for (s, enc) in [&drv, &tur, &base].iter().zip(encoders) {
+            stop(s, enc);
+        }
+
+        eprintln!(
+            "frames drv={} tur={} base={}; switch {:.1} s before the end; base grays first {:.1} last {:.1}",
+            g_drv.len(),
+            g_tur.len(),
+            g_base.len(),
+            switched_at.elapsed().as_secs_f64(),
+            g_base.first().copied().unwrap_or(-1.0),
+            g_base.last().copied().unwrap_or(-1.0)
+        );
+        for f in &finals {
+            eprintln!("final: {f}");
+        }
+        for (name, g, ok) in [("drv", &g_drv, ok_drv), ("tur", &g_tur, ok_tur), ("base", &g_base, ok_base)] {
+            assert!(ok, "{name} reader did not end cleanly");
+            assert!(g.len() >= 140, "{name} reader got {} frames in 12 s", g.len());
+        }
+        assert!(g_drv.iter().all(|g| (g - 60.0).abs() < 6.0), "driver path showed another camera");
+        assert!(g_tur.iter().all(|g| (g - 200.0).abs() < 6.0), "turret path showed another camera");
+        let first = g_base.iter().position(|g| (g - 200.0).abs() < 6.0).expect("mirror never switched");
+        assert!(first > 30, "mirror switched too early, at frame {first}");
+        assert!(g_base[..first].iter().all(|g| (g - 60.0).abs() < 6.0), "mirror mixed pictures before the switch");
+        // A frame or two of decoder blend at the cut is allowed.
+        let after = &g_base[first..];
+        let off = after.iter().filter(|g| (*g - 200.0).abs() >= 6.0).count();
+        assert!(off <= 2, "{off} mixed frames after the switch");
+        for f in &finals {
+            assert_eq!(field(f, "ffmpeg_starts"), "1", "{f}");
+            assert_eq!(field(f, "klv"), "srt", "{f}");
+        }
+
+        // KLV on the mirror's RTSP path: valid units, driver then turret.
+        assert!(sdp.to_ascii_uppercase().contains("SMPTE336M"), "{sdp}");
+        let klv: Vec<u32> = tracks
+            .iter()
+            .filter(|(m, _)| m == "application")
+            .flat_map(|(_, pkts)| pkts.iter())
+            .map(|(_, _, p)| heading_class(&tags(p).expect("valid ST 0601 unit")))
+            .collect();
+        // 8 s of capture at 15 fps is at most 120 units.
+        assert!(klv.len() >= 90, "{} KLV units in 8 s", klv.len());
+        let cut = klv.iter().position(|c| *c == 5).expect("no turret KLV after the switch");
+        assert!(klv[..cut].iter().all(|c| *c == 1), "turret KLV before the switch");
+        assert!(klv[cut..].iter().all(|c| *c == 5), "driver KLV after the switch: {:?}", &klv[cut..]);
+        eprintln!("mirror KLV: {} driver units, then {} turret units", cut, klv.len() - cut);
+    }
 }
