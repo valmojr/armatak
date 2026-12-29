@@ -42,7 +42,8 @@ if (_mavlinkAddress isEqualTo "") exitWith {};
 // alt: above sea level (MAVLink alt is MSL); rel_alt: above the ground
 // under the UAV. alt - rel_alt is the ground height, used for home.
 private _pos = [_uav] call EFUNC(client,extractClientPosition);
-private _relAlt = ((getPosATL _uav) select 2) max 0;
+// Over the sea ATL is above the seabed: use the height above the water.
+private _relAlt = ([(getPosATL _uav) select 2, (getPosASLW _uav) select 2] select (surfaceIsWater (getPosASL _uav))) max 0;
 if (isNil {_uav getVariable "armatak_uas_home_atl"}) then {
 	_uav setVariable ["armatak_uas_home_atl", getPosATL _uav, true];
 	_uav setVariable ["armatak_uas_home_geo", [_pos select 1, _pos select 2, (_pos select 3) - _relAlt], true];
