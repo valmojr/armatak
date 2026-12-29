@@ -1848,6 +1848,246 @@ impl Session {
             Poll::Skip
         }
     }
+
+    /// Lock, then do the mode's work, then unlock. Returns the step and the
+    /// wait+hold and hold durations of the lock.
+    unsafe fn locked_step<E: Engine>(
+        &mut self,
+        engine: &E,
+        meta: Option<Arc<FrameMeta>>,
+    ) -> Result<(Step, Duration, Duration), String> {
+        let t0 = Instant::now();
+        let guard = engine.acquire()?;
+        let t1 = Instant::now();
+        let step = self.step(engine, meta);
+        drop(guard);
+        Ok((step, t0.elapsed(), t1.elapsed()))
+    }
+
+    /// The mode's work. The caller holds the engine guard.
+    unsafe fn step<E: Engine>(&mut self, engine: &E, meta: Option<Arc<FrameMeta>>) -> Step {
+        match self.shared.mode {
+            Mode::Lock => Step::Locked,
+            Mode::Enum => match engine.find(&self.name) {
+                Ok(Some((_tex, frame))) => Step::Found(frame),
+                Ok(None) => Step::Missing,
+                Err(e) => Step::Failed(e),
+            },
+            Mode::Copy | Mode::Publish => match engine.find(&self.name) {
+                Ok(Some((tex, frame))) => {
+                    match self
+                        .cap
+                        .get_or_insert_with(Default::default)
+                        .tick_meta(&tex, frame, meta)
+                    {
+                        Ok(out) => Step::Captured(out),
+                        Err(e) => Step::Failed(e),
+                    }
+                }
+                Ok(None) => Step::Missing,
+                Err(e) => Step::Failed(e),
+            },
+        }
+    }
+
+    /// One `uas:r2t_tick`: rate-limited to the session fps.
+    pub(crate) fn tick_with<E: Engine>(&mut self, engine: &E) -> String {
+        self.tick_with_meta(engine, None)
+    }
+
+    /// One `uas:r2t_tick_klv`: as `tick_with`, and `meta` goes with the
+    /// frame copied in this tick. With KLV a plain tick that is due answers
+    /// `OK due` and copies nothing, so script measures the metadata only
+    /// then; a call up to half an interval early still counts as due.
+    pub(crate) fn tick_with_meta<E: Engine>(&mut self, engine: &E, meta: Option<FrameMeta>) -> String {
+        if !self.on_owner() {
+            return "ERR_WRONG_THREAD".into();
+        }
+        let start = Instant::now();
+        let early = if meta.is_some() {
+            self.interval / 2
+        } else {
+            Duration::ZERO
+        };
+        {
+            let mut s = lock(&self.shared.status);
+            s.calls += 1;
+            if self.shared.mirror {
+                s.last_tick = Some(start);
+                s.ticks += 1;
+                return "OK mirror".into();
+            }
+            if !self.is_due(start, early) {
+                s.skipped += 1;
+                return "OK skip".into();
+            }
+            // With KLV every copy carries its metadata: a plain tick that
+            // is due only says so, and the game thread follows with
+            // uas:r2t_tick_klv in the same frame.
+            if meta.is_none() && self.shared.klv.is_some() {
+                return "OK due".into();
+            }
+        }
+        self.advance(start);
+        let meta = meta.map(Arc::new);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            self.locked_step(engine, meta)
+        }));
+        self.finish(start, result)
+    }
+
+    /// Records the outcome of one capture (begun at `start`) and hands a
+    /// copied frame to the encoder.
+    fn finish(
+        &mut self,
+        start: Instant,
+        result: std::thread::Result<Result<(Step, Duration, Duration), String>>,
+    ) -> String {
+        let mode = self.shared.mode;
+        let mut s = lock(&self.shared.status);
+        s.last_tick = Some(Instant::now());
+        let (step, total, hold) = match result {
+            Err(_) => {
+                s.state = "error";
+                s.error("tick panic".into());
+                return "ERR_PANIC".into();
+            }
+            Ok(Err(e)) => {
+                s.state = "error";
+                s.error(e.clone());
+                return format!("ERR {e}");
+            }
+            Ok(Ok(v)) => v,
+        };
+        let total_ms = total.as_secs_f64() * 1000.0;
+        s.ticks += 1;
+        s.lock_n += 1;
+        s.lock_sum_ms += total_ms;
+        s.lock_max_ms = s.lock_max_ms.max(total_ms);
+        s.hold_sum_ms += hold.as_secs_f64() * 1000.0;
+        s.hold_max_ms = s.hold_max_ms.max(hold.as_secs_f64() * 1000.0);
+        let live = if mode == Mode::Publish && s.sent == 0 {
+            "starting"
+        } else {
+            "running"
+        };
+        let mut frame = None;
+        match step {
+            Step::Locked => s.state = live,
+            Step::Found(id) => {
+                s.state = live;
+                s.last_frame = Some(id);
+            }
+            Step::Missing => {
+                s.missing += 1;
+                s.state = "waiting_texture";
+            }
+            Step::Failed(e) => {
+                s.state = "error";
+                s.error(e);
+            }
+            Step::Captured(out) => {
+                if s.state != "running" {
+                    s.state = live;
+                }
+                s.src = Some(out.src);
+                s.new += out.copied as u64;
+                s.repeat += out.repeat as u64;
+                s.gpu_busy += out.gpu_busy as u64;
+                s.dropped += out.dropped;
+                s.size_changes += out.size_changed as u64;
+                if let Some(f) = out.frame {
+                    s.read += 1;
+                    if mode == Mode::Publish {
+                        frame = Some(f);
+                    } else {
+                        s.last_frame = Some(f.frame_id);
+                    }
+                }
+            }
+        }
+        let tick_ms = start.elapsed().as_secs_f64() * 1000.0;
+        s.tick_sum_ms += tick_ms;
+        s.tick_max_ms = s.tick_max_ms.max(tick_ms);
+        drop(s);
+        if let Some(f) = frame {
+            if self.shared.mailbox.put(f) {
+                lock(&self.shared.status).dropped += 1;
+            }
+        }
+        "OK".into()
+    }
+
+    /// Stops the encoder and ffmpeg, then releases the D3D objects under the
+    /// graphics lock on the owner thread. Waits at most `STOP_WAIT`.
+    pub(crate) fn stop_with<E: Engine>(self, engine: &E) -> String {
+        stop_all(vec![self], engine).pop().unwrap_or_default()
+    }
+
+    /// First step of a stop, without waiting: no new ffmpeg, the running one
+    /// killed, the unsent frame dropped and the encoder woken.
+    fn signal_stop(&self) {
+        let sh = &self.shared;
+        sh.stop.store(true, Ordering::Relaxed);
+        sh.mailbox.close();
+        sh.kill_child();
+    }
+
+    /// Last step: waits for the encoder until `deadline`, then releases the
+    /// D3D objects. An encoder still in a connect or probe ends by itself.
+    fn finish_stop<E: Engine>(mut self, engine: &E, deadline: Instant) -> String {
+        let sh = Arc::clone(&self.shared);
+        if let Some(rx) = self.encoder.take() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+                lock(&sh.status).error("encoder thread still exiting".into());
+            }
+        }
+        // The stop flag keeps a late encoder from respawning ffmpeg.
+        sh.kill_child();
+        if let Some(cap) = self.cap.take() {
+            if self.on_owner() {
+                match unsafe { engine.acquire() } {
+                    Ok(guard) => {
+                        drop(cap);
+                        drop(guard);
+                    }
+                    Err(e) => {
+                        // Never release D3D objects without the lock.
+                        std::mem::forget(cap);
+                        lock(&sh.status).error(format!("release skipped: {e}"));
+                    }
+                }
+            } else {
+                std::mem::forget(cap);
+                lock(&sh.status).error("stop off the owner thread; staging not released".into());
+            }
+        }
+        lock(&sh.status).state = "stopped";
+        let reply = sh.render();
+        log::info!("uas:r2t session stop -> {reply}");
+        reply
+    }
+}
+
+/// Longest wait of a stop for the encoder threads, all sessions together:
+/// the game frame that stops the video waits no longer than this.
+#[cfg(windows)]
+const STOP_WAIT: Duration = Duration::from_millis(100);
+
+/// Stops sessions together: all are signalled, and their ffmpeg killed,
+/// before any wait, and one deadline covers every wait. The replies are in
+/// the order of `sessions`.
+#[cfg(windows)]
+fn stop_all<E: Engine>(sessions: Vec<Session>, engine: &E) -> Vec<String> {
+    for s in &sessions {
+        s.signal_stop();
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    sessions
+        .into_iter()
+        .map(|s| s.finish_stop(engine, deadline))
+        .collect()
 }
 
 /// Kills ffmpeg without taking locks; for DLL detach.
