@@ -543,3 +543,53 @@ fn pinhole_footprint_from_mavlink_matches_the_klv_corners() {
         }
     }
 }
+
+/// A whole broadcast, and the replies to the ground station's discovery
+/// requests, with the callsign and the controlling player's name the mod
+/// sends: no field may slice the text by byte and panic.
+#[test]
+fn non_ascii_callsign_builds_every_packet() {
+    use super::identity::{stable_mavlink_identity, stable_system_id, uastool_uid};
+    let views = r#",[1024,576,15],["rtsp://h/uas1_driver",-5,45,0,73.7,45,0,0,0,0],["rtsp://h/uas1_turret",-60,90,0,10.4,5.9,0,0,0,0]"#;
+    for callsign in [
+        "João | João [ON]",
+        "Ação | João [ON]",
+        "aÁguia-1 | João [ON]",
+        "Дрон-7 | Пилот [ON]",
+        "a🚁 | João [OFF]",
+        "🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁 Coração Valente Ñandú",
+    ] {
+        let fields = base(39.9, 25.24, 1204.0, 239.0, 45.0, 12.0, [0.0, 0.0, 45.0]).replacen(
+            r#""Falcon""#,
+            &format!("{callsign:?}"),
+            1,
+        );
+        let payload = UasSystemPayload::from_arma(format!("[{fields}{views}]")).expect("payload");
+        assert_eq!(payload.callsign, callsign);
+        let result = std::panic::catch_unwind(|| {
+            let identity = stable_mavlink_identity(&payload.callsign, &payload.entity_uuid);
+            let system_id = stable_system_id(&identity);
+            forget_system(system_id);
+            record_system(system_id, &identity, &payload);
+            let system = latest_system(system_id).unwrap();
+            let _ = uastool_uid(&identity);
+            let packets = system_packets(system_id, &identity, &payload, &system);
+            let frames: Vec<Frame> = packets.iter().map(|p| decode(p)).collect();
+            let mut replies = Vec::new();
+            for request in [148u32, 242, 259, 269, 270, 265, 271, 158, 280] {
+                let mut msg = Vec::new();
+                for param in [request as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                    msg.extend_from_slice(&param.to_le_bytes());
+                }
+                msg.extend_from_slice(&512u16.to_le_bytes());
+                msg.extend_from_slice(&[system_id, 0, 0]);
+                let packet = super::crc::build_v2_packet(255, 190, 76, &msg, 152);
+                replies.extend(super::callbacks::mavlink_response_packets(&packet));
+            }
+            forget_system(system_id);
+            (frames.len(), replies.len())
+        });
+        let (frames, _) = result.unwrap_or_else(|_| panic!("panicked on callsign {callsign:?}"));
+        assert!(frames > 10, "{callsign:?}");
+    }
+}
