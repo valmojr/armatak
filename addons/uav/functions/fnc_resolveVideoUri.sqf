@@ -1,9 +1,18 @@
 #include "..\script_component.hpp"
+/*
+ * Video URL of a UAV, from the existing settings: the UAV's 3DEN video URL
+ * first, then the Video Feed URL of the client dialog, then a placeholder.
+ *
+ * Arguments:
+ * 0: UAV, or objNull for the session URL only <OBJECT>
+ *
+ * Return Value:
+ * URL <STRING>
+ */
 
 params [["_uav", objNull, [objNull]]];
 
 private _defaultVideoUri = "rtsp://undefined:554/fpv";
-private _activelyControlledUav = if (!isNull player) then {getConnectedUAV player} else {objNull};
 
 private _normalize = {
 	params ["_rawUrl"];
@@ -20,26 +29,13 @@ private _normalize = {
 	format ["rtp://%1", _url]
 };
 
+private _url = "";
 if (!isNull _uav) then {
-	private _objectVideoUrl = [_uav] call armatak_fnc_extract_marker_video_url;
-	private _normalizedObjectVideoUrl = [_objectVideoUrl] call _normalize;
-	if (_normalizedObjectVideoUrl isNotEqualTo "") exitWith {
-		_normalizedObjectVideoUrl
-	};
-
-	private _activeSessionVideoUrl = player getVariable [QEGVAR(client,video_feed_url), ""];
-	private _normalizedActiveSessionVideoUrl = [_activeSessionVideoUrl] call _normalize;
-	if (_normalizedActiveSessionVideoUrl isNotEqualTo "") exitWith {
-		_normalizedActiveSessionVideoUrl
-	};
-
-	_defaultVideoUri
+	_url = [[_uav] call armatak_fnc_extract_marker_video_url] call _normalize;
 };
-
-private _sessionVideoUrl = player getVariable [QEGVAR(client,video_feed_url), ""];
-private _normalizedSessionVideoUrl = [_sessionVideoUrl] call _normalize;
-if (_normalizedSessionVideoUrl isNotEqualTo "") exitWith {
-	_normalizedSessionVideoUrl
+if (_url isEqualTo "") then {
+	_url = [player getVariable [QEGVAR(client,video_feed_url), ""]] call _normalize;
 };
+if (_url isEqualTo "") exitWith {_defaultVideoUri};
 
-_defaultVideoUri
+_url
