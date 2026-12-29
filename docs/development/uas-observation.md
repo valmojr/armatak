@@ -552,3 +552,133 @@ All on our own MediaMTX on free ports.
    Then turn the turret and zoom. Corner 1 must stay at the picture's upper left, and HFOV/VFOV must follow the zoom at a ratio of 16:9 in their tangents.
 6. **Repeat in three cases:** a pause (Esc for 10 s: the tag-2 time must hold), a PiP quality change (the reader stays), and the driver camera (the angles relative to the platform go to the fixed driver direction).
 
+## Driver and turret cameras
+
+In game the feed always showed the turret, even from the driver seat: nothing changed the source after the stream started. Both cameras are now published, one RTSP path each, and ATAK's Switch Camera button moves between them.
+
+### How the ground station switches (observed)
+
+- **Per component.** The ground station keeps one URI per camera component (100 to 105) and stream, taken from that component's `VIDEO_STREAM_INFORMATION` (269), and one HFOV/VFOV per component from its `CAMERA_FOV_STATUS` (271).
+- **Switch Camera.** The button appears once two components announce a URI. A press sends `MAV_CMD_VIDEO_STOP_STREAMING` (2503) to the old component, `MAV_CMD_VIDEO_START_STREAMING` (2502) with param1 = stream to the new one, and `MAV_CMD_REQUEST_VIDEO_STREAM_STATUS` (2505).
+- **Same URI, same picture.** The picture changes only when the new component announces a different URI. Both components used to announce the same URI, so the button was shown but the picture never changed. That is the cause of the in-game report.
+- **No URI.** Without a MAVLink URI, the marker's `videoUrl` is used.
+- **Seen in game.** `armatak.log` on 2026-12-28 at 22:04:41 to 22:04:42 and at 22:13:56 records 2503 to component 100, then 2502 to component 101 with param1 = 1, from the EUD.
+- **Core ATAK** (`VideoMapItemController`, ATAK CIV source). The sensor marker UID is `tag10_tag3` and reuses a CoT marker with that UID. Each feed gets its own SPI. Both camera paths can therefore carry the same callsign and platform tags (3, 4, 10): there is one aircraft marker and one SPI per open feed.
+- **Unknown.**
+  - Whether two EUDs on one UAV each send 2502 for their own choice. One EUD was seen.
+  - Whether a picture-in-picture view opens the other URI by itself or needs the user.
+  - Whether the 2502 to component 100 at 22:04 was the initial selection or a press.
+
+### Design: one path per camera
+
+| Path (UAV URL `…/uas1`) | Player in the driver seat | Player in the gunner seat | Player in neither seat |
+|---|---|---|---|
+| `…/uas1_driver` | driver view | driver view | driver view |
+| `…/uas1_turret` | turret view | turret view | turret view |
+| `…/uas1` (video CoT, old registrations, mDNS) | driver view | turret view | the last seat held; the turret before any |
+
+- **What each path carries.** Each path carries the picture of its camera and the KLV of that same camera. The picture is the engine's driver or turret view, as before: `fnc_cameraPose` per source, no offsets, no per-model framing.
+- **The UAV's own URL.** `…/uas1` keeps working for anyone who registered it and for the video CoT. It is a mirror (`uas:r2t_cam_mirror`): a session with its own encoder that publishes the already converted frames, with their KLV, of the camera it follows. It costs no third render and no game-thread copy. A seat change switches what it follows. Its readers stay connected: the same encoder, size and server session, and one ffmpeg.
+- **MAVLink.**
+  - Component 100 ("<callsign> Driver") announces `…/uas1_driver`, and component 101 ("<callsign> Turret") announces `…/uas1_turret`.
+  - Each announces the real 1024x576 at 15 fps, and its own attitude, HFOV/VFOV and frame centre in `MOUNT_ORIENTATION`, `CAMERA_FOV_STATUS`, `CAMERA_INFORMATION` and `VIDEO_STREAM_INFORMATION`.
+  - A camera's own path is announced only once its session reports `running`, so an announced path gives a picture when opened. Until then, and for a UAV this PC does not publish, the component announces the UAV's URL.
+- **No turret.** A UAV without a turret publishes the driver view on `…/uas1`. Only component 100 is announced, with that URL.
+- **Both cameras render all the time.** Rendering only the camera that has a viewer was rejected for these reasons:
+  - There is no reliable viewer signal. Core ATAK and the inset send nothing when they open a URL, and 2502 comes per EUD.
+  - Each URL is announced to the EUD and may be opened at any moment, and it must then show a picture without anyone doing anything in game.
+  - The cost of the second camera is measured below.
+- **The MediaMTX server.** It needs no change. The owner's configuration accepts any path (`all_others`).
+
+### Defects fixed
+
+- **Discovery is not a selection.**
+  - `MAV_CMD_REQUEST_CAMERA_INFORMATION` (521), `REQUEST_VIDEO_STREAM_INFORMATION` (2504), `REQUEST_VIDEO_STREAM_STATUS` (2505) and `REQUEST_MESSAGE` (512) answer for the component addressed. Component 0 or 1 means every camera.
+  - None of them changes the selection. Only 2502 records it, and the log reads `MAVLink camera selected`.
+  - What a path shows never depends on the selection.
+- **The driver component reports the driver camera.** Component 100 used to send the body attitude with the turret's FOV (`armatak_uas_fov`). It now sends the driver camera's own attitude, FOV and frame centre, measured from the same pose the stream renders (`fnc_cameraMavlink`). Component 101 does the same for the turret.
+- **`MOUNT_ORIENTATION`.** The pitch used to be written into the roll field. The fields are now roll, pitch and yaw relative to the heading, plus the absolute yaw.
+- **Format.** Stream and camera information used to advertise a hard-coded 1280x720 at 30 fps. They now advertise what is published, 1024x576 at 15 fps, or 0 (unknown) when this PC does not publish.
+
+### Script and extension interface
+
+- **`uas:send_uas_system`.** It accepts three values after the 26 old fields:
+  - `[width, height, fps]`;
+  - a driver block, `[uri, pitch, yaw, roll, hfov, vfov, hasCentre, lat, lon, altMsl]`;
+  - a turret block in the same form, or `[]` when there is no turret.
+
+  A script that sends only the 26 fields keeps the old behaviour: one shared URI, the body attitude for component 100 and the gimbal values for component 101.
+- **Sessions by key.**
+  - `uas:r2t_cam_publish [key, r2tName, fps, url, w, h, srtPort, transform, callsign, platform]` starts one capture session. An SRT port of 0 means video only.
+  - `uas:r2t_cam_mirror [key, fps, url, w, h, srtPort, transform, callsign, platform]` starts a mirror.
+  - `uas:r2t_cam_follow [mirrorKey, sourceKey]` sets what a mirror follows.
+  - `uas:r2t_cam_status [key]` and `uas:r2t_cam_stop [key]`.
+  - `uas:r2t_stop` stops every session.
+  - Up to 4 sessions run at a time. The old single-session commands still act on the key `""`.
+- **Per frame.**
+  - `uas:r2t_cam_tick [keys]` answers `OK due=drv,tur` and takes the mirror's tick.
+  - The script then measures only the due cameras and calls `uas:r2t_cam_capture [[key, values37 or []], ...]`.
+  - Every due texture is copied under one graphics lock, each with its own metadata.
+- **Mod keys and names.** `drv` and `tur` render `armatakuasdrv` and `armatakuastur`; `base` is the UAV's URL. All of them start, or none does: on any refusal all sessions stop and the start is retried after 10 s. The KLV fallback to video only also applies to every session together.
+- **Seat changes.** They are logged as `UAV camera seat path: driver -> turret (seat GUNNER)`. Each session's state changes are logged separately, and the 30 s status logs one line per session.
+
+### Cost
+
+- **Encoder thread.** ffmpeg 8.1 `-benchmark`, 600 frames of 1024x576, libx264 ultrafast, zerolatency, `-bf 0`, `-g 30`:
+  - Single thread: 2.78 s of CPU, against 0.41 s for the source and pixel conversion alone. That is about 4 ms of CPU per frame, or about 6% of one core at 15 fps, per encoder.
+  - With default threads, the wall time was 0.8 s.
+  - The design runs three encoders for a UAV with a turret: about 18% of one core in total.
+- **Conversion.** Each capture session also converts its texture: 6.7 to 9 ms per frame for a 1024² texture (`convert_cost`, above), about 12% of one core each. The mirror converts nothing; it copies the 2.4 MB frame.
+- **Game thread.** One 1024² texture copy costs 1.1 to 1.2 ms on WARP. Two cameras cost twice that, under a single lock: `both_cameras_capture_under_one_lock` counts one lock per frame for both.
+- **Total per second.** Two copies at 15 fps cost about 33 ms of game-thread time per second, against about 17 ms for one camera. At the 512² texture of the owner's PiP setting, a copy is 0.3 ms.
+- **Not measured.** The GPU cost of the second render-to-texture in game.
+
+### Tests
+
+- **Components** (`src/uas/cameras.rs`, 137 lib tests in total):
+  - `each_component_announces_its_own_uri_and_format`: component 100 announces `uas1_driver` and 101 announces `uas1_turret`, at 1024x576 and 15 fps.
+  - `driver_component_reports_the_driver_view_never_the_turret`: the driver's FOV, attitude and frame centre, never the turret's.
+  - `discovery_never_counts_as_a_selection`: 521, 2504, 2505 and 512 leave the selection alone, and 2502 sets it.
+  - `uav_without_turret_announces_only_the_driver`.
+  - `older_script_keeps_one_shared_uri`.
+  - In `payload.rs`, `parses_camera_views_after_the_base_fields`.
+- **`both_cameras_capture_under_one_lock`** (WARP):
+  - Two capture sessions and a mirror, on two textures.
+  - One lock per frame.
+  - A second capture in the same frame answers `OK skip`.
+  - Each session copies its own texture.
+  - The mirror is ticked every frame and reads nothing.
+- **`mirror_switch_keeps_every_reader`** (ignored, `ARMATAK_TEST_MEDIAMTX`). This is the mod's layout on our own MediaMTX: `camdrv` is gray 60 with KLV heading class 1, `camtur` is gray 200 with class 5, and `cambase` is the mirror. Three readers run for 12 s, and halfway through the mirror switches from the driver to the turret.
+  - **Results, three runs:**
+    - Every reader ended clean with 172 to 177 frames.
+    - The driver and turret readers only ever saw their own picture.
+    - The mirror reader saw only the driver picture before the switch and the turret picture after it, without reconnecting. The test allows at most 2 mixed frames at the cut.
+    - Each session had one ffmpeg with `klv=srt`.
+    - On the mirror's RTSP path, as ATAK's library reads it, the SDP has `SMPTE336M`. Every KLV unit was valid, about 30 driver units and then 76 to 87 turret units, with no turret unit before the switch and no driver unit after it.
+  - **Test setup fix.** A session reports `running` when its ffmpeg is up, a moment before MediaMTX has the path. A reader opened in that moment got 404, so the test now waits for DESCRIBE to answer 200. ATAK retries on its own.
+
+### In-game test plan
+
+1. **Start.** Take a UAV with a turret (AR-2 Darter), connected, with the usual local `rtsp://…/uas1` URL. In `armatak.log` the start line should list the paths `driver …/uas1_driver`, `turret …/uas1_turret` and `seat camera …/uas1`, and `KLV true`. Within a few seconds, each of the sessions `drv`, `tur` and `base` should log the state `running`.
+2. **Switch Camera.** In UAS Tool, open the video. Switch Camera should now be shown. Each press should change the picture between the driver view and the turret view, and the log should show `MAVLink camera selected: … component 100` or `101`. The HFOV/VFOV shown should change with the camera.
+3. **Seats.** With the old `uas1` feed open in ATAK's video player:
+   - Take the driver seat: the feed changes to the driver view within a frame, and the log shows `seat path: turret -> driver`.
+   - Take the gunner seat: it changes back.
+   - Leave both seats (for example, close the terminal): it keeps the last view.
+   - The player must not reconnect at any point.
+4. **Both feeds at once.** On a second EUD or in the inset, open `uas1_driver` and `uas1_turret` while switching and changing seats. Neither may drop or change picture.
+5. **KLV per camera.**
+   - Open `uas1_driver`, then `uas1_turret`. Each should place the SPI where its own camera looks.
+   - Record each path for 10 s as in the KLV test plan, and check tags 18 to 20 and 16 to 17. The driver path should be near the fixed driver direction and FOV, and the turret path should follow the turret and its zoom.
+6. **Kept from before.** Change the PiP quality: all readers stay. Pause for 10 s: all paths resume without reconnecting. The output stays 1024x576.
+7. **Cost.** Compare the game fps and `tick_ms_avg` of `drv` and `tur` with the one-camera runs above (about 1 ms).
+8. **No turret.** Connect to a UAV without a turret. Only `…/uas1` is published, it shows the driver view, and UAS Tool shows no Switch Camera.
+
+### Not verified
+
+- Nothing of this was run in game: the switch from ATAK, the seat changes, and the GPU and frame cost of the second render.
+- With two EUDs, who selects what. The paths do not depend on it.
+- Whether the inset widget opens the other camera by itself.
+- `currentVisionMode` per camera. Each camera has its own effect, but the open question from the single-camera version still applies.
+- The old single-session commands are kept but no longer used by the mod.
+
