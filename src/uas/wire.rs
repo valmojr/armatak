@@ -329,3 +329,29 @@ pub(crate) fn find(frames: &[Frame], id: u32, component: u8) -> Vec<&Frame> {
         .filter(|fr| fr.id == id && fr.component == component)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// COMMAND_ACK decodes with the CRC extra of its definition (143).
+    #[test]
+    fn command_ack_decodes_against_its_definition() {
+        assert_eq!(crc_extra(77), 143);
+        let ack = decode(&crate::uas::packets::command_ack_packet(7, 100, 2504, 4));
+        assert_eq!((ack.system, ack.component, ack.id), (7, 100, 77));
+        assert_eq!((ack.u16(0), ack.u8(2)), (2504, 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "message 9999 not described")]
+    fn an_undescribed_message_is_refused() {
+        base_fields(9999);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a MAVLink frame: 0x55")]
+    fn a_frame_without_a_start_byte_is_refused() {
+        decode(&[0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}

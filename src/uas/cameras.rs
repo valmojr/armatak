@@ -514,4 +514,34 @@ mod tests {
         assert_eq!((s[0].3, s[0].4, s[0].5), (0, 0, 0.0));
         forget_system(215);
     }
+
+    /// A view whose URI is not a stream (here http://) is announced as a
+    /// camera, without VIDEO_STREAM_INFORMATION or STATUS.
+    #[test]
+    fn view_without_a_stream_uri_sends_no_stream_messages() {
+        let web = DRIVER.replace("rtsp://10.0.0.5:8554/uas1_driver", "http://10.0.0.5/uas1");
+        record(216, &format!(",[1024,576,15],{web},[]"));
+        let system = latest_system(216).unwrap();
+        let ids: Vec<(u8, u32)> = system.cameras.broadcast(216).iter().map(|p| {
+            let (c, id, _) = parse(p);
+            (c, id)
+        }).collect();
+        assert_eq!(ids, vec![(100, 0), (100, 259), (100, 265), (100, 271), (1, 158)]);
+        forget_system(216);
+    }
+
+    /// With no camera at all the gimbal reports level and straight ahead.
+    #[test]
+    fn empty_camera_set_reports_a_level_gimbal() {
+        let set = CameraSet {
+            views: Vec::new(),
+            format: StreamFormat::default(),
+            position: (40.0, 25.0, 300.0),
+            heading_deg: 90.0,
+        };
+        let (c, id, m) = parse(&set.mount_status(217));
+        assert_eq!((c, id), (1, 158));
+        assert_eq!((i32_at(&m, 0), i32_at(&m, 4), i32_at(&m, 8)), (0, 0, 0));
+        assert_eq!(set.broadcast(217).len(), 1, "only MOUNT_STATUS");
+    }
 }
