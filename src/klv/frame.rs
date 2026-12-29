@@ -13,6 +13,11 @@
 
 use super::st0601::{LatLon, UasMetadata};
 
+pub(crate) type V3 = [f64; 3];
+
+/// Number of values in the `uas:r2t_tick_klv` array.
+pub(crate) const TICK_VALUES: usize = 37;
+
 /// World (x east, y north, metres) to latitude and longitude.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MapTransform {
@@ -66,6 +71,174 @@ pub(crate) struct Labels {
     pub callsign: String,
     /// Tag 10: the platform type, for example "AR-2 Darter".
     pub platform: String,
+}
+
+/// What the game thread measured for one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameMeta {
+    /// Capture instant, microseconds since 1970 UTC.
+    pub utc_us: u64,
+    /// Camera position, world, z above sea level.
+    pub sensor: V3,
+    /// Platform forward and up axes, world.
+    pub platform_dir: V3,
+    pub platform_up: V3,
+    /// Camera direction and up in the platform's model frame (x right,
+    /// y forward, z up).
+    pub cam_dir: V3,
+    pub cam_up: V3,
+    /// `camSetFov` value: tan(vfov / 2) of the published picture.
+    pub fov: f64,
+    /// Platform velocity, world, m/s.
+    pub velocity: V3,
+    /// 0 normal, 1 night vision, 2 thermal.
+    pub vision: u8,
+    /// Terrain point at the picture centre, world, z above sea level.
+    pub centre: Option<V3>,
+    /// Terrain points of the picture corners: upper left, upper right,
+    /// lower right, lower left. Only when all four rays hit the terrain.
+    pub corners: Option<[V3; 4]>,
+}
+
+fn v3(v: &[f64], at: usize) -> V3 {
+    [v[at], v[at + 1], v[at + 2]]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm(a: V3) -> Option<V3> {
+    let m = dot(a, a).sqrt();
+    (m > 1e-9).then(|| [a[0] / m, a[1] / m, a[2] / m])
+}
+
+fn wrap_360(deg: f64) -> f64 {
+    deg.rem_euclid(360.0)
+}
+
+impl FrameMeta {
+    /// Parses the `uas:r2t_tick_klv` values (see `fnc_cameraStreamFrame`):
+    /// sensor[3], platform dir[3], platform up[3], camera dir[3], camera
+    /// up[3], fov, velocity[3], vision, has centre, centre[3], has corners,
+    /// corners[4][3]. `utc_us` is the tick's own clock.
+    pub(crate) fn from_tick(v: &[f64], utc_us: u64) -> Result<Self, String> {
+        if v.len() != TICK_VALUES {
+            return Err(format!(
+                "ERR_INVALID_KLV expected {TICK_VALUES} values, got {}",
+                v.len()
+            ));
+        }
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err("ERR_INVALID_KLV non-finite value".into());
+        }
+        let centre = (v[20] != 0.0).then(|| v3(v, 21));
+        let corners = (v[24] != 0.0)
+            .then(|| [v3(v, 25), v3(v, 28), v3(v, 31), v3(v, 34)]);
+        Ok(FrameMeta {
+            utc_us,
+            sensor: v3(v, 0),
+            platform_dir: v3(v, 3),
+            platform_up: v3(v, 6),
+            cam_dir: v3(v, 9),
+            cam_up: v3(v, 12),
+            fov: v[15],
+            velocity: v3(v, 16),
+            vision: v[19].clamp(0.0, 2.0) as u8,
+            centre,
+            corners,
+        })
+    }
+
+    /// Platform heading (0..360, grid north), pitch and roll, degrees.
+    pub(crate) fn platform_attitude(&self) -> Option<(f64, f64, f64)> {
+        let d = norm(self.platform_dir)?;
+        let u = norm(self.platform_up)?;
+        let heading = wrap_360(d[0].atan2(d[1]).to_degrees());
+        let pitch = d[2].clamp(-1.0, 1.0).asin().to_degrees();
+        // Right wing down is positive.
+        let r = cross(d, u);
+        let roll = (-r[2]).atan2(u[2]).to_degrees();
+        Some((heading, pitch, roll))
+    }
+
+    /// Sensor azimuth (0..360, clockwise from the nose), elevation (up
+    /// positive) and roll (0..360, clockwise looking along the line of
+    /// sight), relative to the platform, in ST 0601's order: azimuth, then
+    /// elevation, then roll.
+    pub(crate) fn sensor_relative(&self) -> Option<(f64, f64, f64)> {
+        let d = norm(self.cam_dir)?;
+        let u = norm(self.cam_up)?;
+        let az = d[0].atan2(d[1]);
+        let el = d[2].clamp(-1.0, 1.0).asin();
+        // Camera up after azimuth and elevation, before roll.
+        let u0 = [-az.sin() * el.sin(), -az.cos() * el.sin(), el.cos()];
+        let r0 = cross(d, u0);
+        let roll = dot(u, r0).atan2(dot(u, u0));
+        Some((
+            wrap_360(az.to_degrees()),
+            el.to_degrees(),
+            wrap_360(roll.to_degrees()),
+        ))
+    }
+
+    /// Horizontal and vertical field of view of a picture of `aspect`
+    /// (width over height), degrees.
+    pub(crate) fn fovs(&self, aspect: f64) -> (f64, f64) {
+        let t = self.fov.max(0.0);
+        (
+            2.0 * (t * aspect).atan().to_degrees(),
+            2.0 * t.atan().to_degrees(),
+        )
+    }
+
+    /// ST 0601 values for this frame. No HAE tags: altitudes are above sea
+    /// level, as the game gives them.
+    pub(crate) fn to_uas(&self, map: &MapTransform, labels: &Labels, aspect: f64) -> UasMetadata {
+        let at = |p: V3| map.apply(p[0], p[1]);
+        let (hfov, vfov) = self.fovs(aspect);
+        let attitude = self.platform_attitude();
+        let relative = self.sensor_relative();
+        let slant = self.centre.map(|c| {
+            let d = [c[0] - self.sensor[0], c[1] - self.sensor[1], c[2] - self.sensor[2]];
+            dot(d, d).sqrt()
+        });
+        let text = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        UasMetadata {
+            timestamp_us: self.utc_us,
+            mission_id: text(&labels.callsign),
+            platform_tail_number: text(&labels.callsign),
+            platform_heading_deg: attitude.map(|a| a.0),
+            platform_pitch_deg: attitude.map(|a| a.1),
+            platform_roll_deg: attitude.map(|a| a.2),
+            platform_designation: text(&labels.platform),
+            image_source_sensor: Some(["EO", "EO NV", "IR"][self.vision.min(2) as usize].into()),
+            sensor_position: Some(at(self.sensor)),
+            sensor_alt_msl_m: Some(self.sensor[2]),
+            sensor_hfov_deg: Some(hfov),
+            sensor_vfov_deg: Some(vfov),
+            sensor_rel_azimuth_deg: relative.map(|r| r.0),
+            sensor_rel_elevation_deg: relative.map(|r| r.1),
+            sensor_rel_roll_deg: relative.map(|r| r.2),
+            slant_range_m: slant,
+            target_width_m: slant.map(|s| 2.0 * s * (hfov / 2.0).to_radians().tan()),
+            frame_center: self.centre.map(at),
+            frame_center_elevation_msl_m: self.centre.map(|c| c[2]),
+            corners: self.corners.map(|c| [at(c[0]), at(c[1]), at(c[2]), at(c[3])]),
+            platform_ground_speed_mps: Some(
+                (self.velocity[0].powi(2) + self.velocity[1].powi(2)).sqrt(),
+            ),
+            platform_call_sign: text(&labels.callsign),
+        }
+    }
 }
 
 #[cfg(test)]
