@@ -1812,6 +1812,41 @@ impl Session {
         ok
     }
 
+    /// A mirror: no capture, no engine call.
+    pub(crate) fn start_mirror(
+        key: String,
+        fps: u32,
+        url: String,
+        out_size: (u32, u32),
+        klv: Option<KlvConfig>,
+    ) -> Result<Session, String> {
+        validate_start(&key, fps, Mode::Publish, &url)?;
+        validate_out_size(out_size.0, out_size.1)?;
+        let cname = std::ffi::CString::new(key.as_str()).map_err(|_| "ERR_INVALID_NAME")?;
+        let mut sh = Shared::new(key, fps, Mode::Publish, url);
+        sh.out_size = Some(out_size);
+        sh.klv = klv;
+        sh.mirror = true;
+        let shared = Arc::new(sh);
+        let encoder = Some(spawn_worker("armatak-r2t-mirror", &shared, encoder_loop)?);
+        log::info!(
+            "uas:r2t mirror start name={} fps={} out={}x{} url={}",
+            shared.name,
+            shared.fps,
+            out_size.0,
+            out_size.1,
+            shared.url_safe
+        );
+        Ok(Session {
+            shared,
+            owner: std::thread::current().id(),
+            name: cname,
+            cap: None,
+            interval: Duration::from_secs_f64(1.0 / fps as f64),
+            next_due: None,
+            encoder,
+        })
+    }
 
     /// True when a capture is due at `now`; `early` lets a call that
     /// follows a due answer in the same frame through.
@@ -2492,6 +2527,30 @@ fn cam_capture_cmd(entries: Vec<(String, Vec<f64>)>) -> String {
     }
 }
 
+#[cfg(windows)]
+fn follow(slots: &[(String, Session)], mirror_key: &str, source_key: &str) -> String {
+    let Some((_, mirror)) = slots.iter().find(|(k, _)| k == mirror_key) else {
+        return "ERR_NO_MIRROR".into();
+    };
+    if !mirror.shared.mirror {
+        return "ERR_NOT_A_MIRROR".into();
+    }
+    let source = if source_key.is_empty() {
+        None
+    } else {
+        match slots.iter().find(|(k, _)| k == source_key) {
+            Some((_, s)) if !s.shared.mirror && s.shared.mode == Mode::Publish => Some(s),
+            Some(_) => return "ERR_NOT_A_SOURCE".into(),
+            None => return "ERR_NO_SOURCE".into(),
+        }
+    };
+    unfollow(slots, &mirror.shared);
+    if let Some(source) = source {
+        lock(&source.shared.mirrors).push(Arc::clone(&mirror.shared));
+    }
+    log::info!("uas:r2t mirror {mirror_key} follows {}", if source_key.is_empty() { "nothing" } else { source_key });
+    format!("OK {mirror_key} follows {source_key}")
+}
 
 /// Kills ffmpeg without taking locks; for DLL detach.
 pub fn on_unload() {
@@ -2567,6 +2626,74 @@ pub fn r2t_cam_publish(
     })
 }
 
+/// `uas:r2t_cam_mirror [key, fps, url, width, height, srtPort, transform,
+/// callsign, platform]`: a session that captures nothing and publishes the
+/// frames, with their KLV, of the session it follows (`uas:r2t_cam_follow`).
+/// Switching what it follows keeps its readers connected: same encoder,
+/// same size, same server session.
+#[allow(clippy::too_many_arguments)]
+pub fn r2t_cam_mirror(
+    key: String,
+    fps: u32,
+    url: String,
+    width: u32,
+    height: u32,
+    srt_port: u32,
+    transform: Vec<String>,
+    callsign: String,
+    platform: String,
+) -> String {
+    guarded(move || {
+        if key.is_empty() || !valid_key(&key) {
+            return "ERR_INVALID_KEY".into();
+        }
+        let klv = match optional_klv(srt_port, &transform, callsign, platform) {
+            Ok(klv) => klv,
+            Err(e) => return e,
+        };
+        #[cfg(not(windows))]
+        {
+            let _ = (fps, url, width, height, klv);
+            "ERR_UNSUPPORTED_PLATFORM".into()
+        }
+        #[cfg(windows)]
+        {
+            let mut slots = lock(&SESSIONS);
+            if let Some(e) = room_for(&slots, &key) {
+                return e;
+            }
+            match Session::start_mirror(key.clone(), fps, url, (width, height), klv) {
+                Ok(session) => {
+                    let sh = &session.shared;
+                    let reply = format!(
+                        "OK started mode=mirror name={} fps={} out={width}x{height} url={} key={key}",
+                        sh.name, sh.fps, sh.url_safe
+                    );
+                    remember(&key, sh);
+                    slots.push((key, session));
+                    reply
+                }
+                Err(e) => e,
+            }
+        }
+    })
+}
+
+/// `uas:r2t_cam_follow [mirrorKey, sourceKey]`: the mirror publishes the
+/// frames of `sourceKey` from now on ("" for none).
+pub fn r2t_cam_follow(mirror_key: String, source_key: String) -> String {
+    guarded(move || {
+        #[cfg(not(windows))]
+        {
+            let _ = (mirror_key, source_key);
+            "ERR_UNSUPPORTED_PLATFORM".into()
+        }
+        #[cfg(windows)]
+        {
+            follow(&lock(&SESSIONS), &mirror_key, &source_key)
+        }
+    })
+}
 
 /// `uas:r2t_cam_tick [keys]`, see `cam_tick_cmd`.
 pub fn r2t_cam_tick(keys: Vec<String>) -> String {

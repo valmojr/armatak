@@ -59,6 +59,8 @@ pub fn init() -> Extension {
                 .command("r2t_status", r2t_stream::r2t_status)
                 .command("r2t_stop", r2t_stream::r2t_stop)
                 .command("r2t_cam_publish", r2t_stream::r2t_cam_publish)
+                .command("r2t_cam_mirror", r2t_stream::r2t_cam_mirror)
+                .command("r2t_cam_follow", r2t_stream::r2t_cam_follow)
                 .command("r2t_cam_tick", r2t_stream::r2t_cam_tick)
                 .command("r2t_cam_capture", r2t_stream::r2t_cam_capture)
                 .command("r2t_cam_status", r2t_stream::r2t_cam_status)
