@@ -47,7 +47,7 @@ pub fn init() -> Extension {
             "uas",
             Group::new()
                 .command("start_endpoint", uas::start_endpoint)
-                .command("list_render_textures", r2t_probe::list_render_textures)
+                .command("r2t_list", r2t::r2t_list)
                 .command("capture_render_texture", r2t_probe::capture_render_texture)
                 .command("start_observation", uas::start_observation)
                 .command("send_observation", uas::send_observation)

@@ -148,6 +148,181 @@ fn output_path(name: &str, path: &str) -> Result<std::path::PathBuf, String> {
     }
     Ok(dir.join(path))
 }
+
+/// One texture read inside the lock.
+pub(crate) struct Readback {
+    width: u32,
+    height: u32,
+    format: i32,
+    samples: u32,
+    gpu_ms: f64,
+    bgra: Vec<u8>,
+}
+
+#[cfg(windows)]
+pub(crate) mod d3d {
+    use super::{classify_format, Layout, Readback, MAX_EDGE, MAX_MATCHES};
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    pub(crate) type OnResult = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        *const c_char,
+    );
+    pub(crate) type GetR2T = unsafe extern "system" fn(*const c_char, OnResult);
+    pub(crate) type GLock = unsafe extern "system" fn() -> *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    /// Serializes commands so the callback statics have one owner at a time.
+    static CALL: Mutex<()> = Mutex::new(());
+    static LISTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Engine graphics lock; vtable slot 0 releases it.
+    pub(crate) struct Guard(pub(crate) *mut c_void);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                let vtable = *(self.0 as *const *const *const c_void);
+                let release: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(*vtable);
+                release(self.0);
+            }
+        }
+    }
+
+    pub(crate) struct Api {
+        pub(crate) get: GetR2T,
+        pub(crate) lock: GLock,
+    }
+
+    pub(crate) unsafe fn api() -> Result<Api, String> {
+        let module = GetModuleHandleA(std::ptr::null());
+        let get = GetProcAddress(module, c"RVExtensionGGetR2TTexture".as_ptr());
+        let lock = GetProcAddress(module, c"RVExtensionGLock".as_ptr());
+        if get.is_null() || lock.is_null() {
+            return Err("ERR_R2T_API_UNAVAILABLE".into());
+        }
+        Ok(Api {
+            get: std::mem::transmute::<*mut c_void, GetR2T>(get),
+            lock: std::mem::transmute::<*mut c_void, GLock>(lock),
+        })
+    }
+
+    /// Runs one enumeration under the graphics lock.
+    unsafe fn enumerate(name: Option<&CStr>, cb: OnResult) -> Result<(), String> {
+        let api = api()?;
+        let raw = (api.lock)();
+        if raw.is_null() {
+            return Err("ERR_GRAPHICS_LOCK_FAILED".into());
+        }
+        let _guard = Guard(raw);
+        (api.get)(name.map_or(std::ptr::null(), CStr::as_ptr), cb);
+        Ok(())
+    }
+
+    unsafe fn describe(raw: *mut c_void) -> Option<D3D11_TEXTURE2D_DESC> {
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        Some(desc)
+    }
+
+    unsafe extern "system" fn on_list(
+        texture: *mut c_void,
+        _srv: *mut c_void,
+        _rtv: *mut c_void,
+        width: u32,
+        height: u32,
+        frame: u32,
+        name: *const c_char,
+    ) {
+        let _ = std::panic::catch_unwind(|| {
+            let name = if name.is_null() {
+                "<null>".into()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            };
+            let detail = match describe(texture) {
+                Some(d) => format!(
+                    " fmt={}({}) samples={} mips={}",
+                    d.Format.0,
+                    super::format_name(d.Format.0),
+                    d.SampleDesc.Count,
+                    d.MipLevels
+                ),
+                None => " tex=null".into(),
+            };
+            if let Ok(mut listed) = LISTED.lock() {
+                if listed.len() < 100 {
+                    listed.push(format!(
+                        "{name} {width}x{height} frame={}{detail} ptr={texture:p}",
+                        super::frame_text(frame)
+                    ));
+                }
+            }
+        });
+    }
+
+    pub fn list() -> Result<Vec<String>, String> {
+        let _call = CALL.lock().map_err(|_| "ERR_BUSY")?;
+        LISTED.lock().map_err(|_| "ERR_STATE")?.clear();
+        unsafe { enumerate(None, on_list)? };
+        Ok(std::mem::take(
+            &mut *LISTED.lock().map_err(|_| "ERR_STATE")?,
+        ))
+    }
+}
+
+/// `uas:r2t_list`: every texture the engine enumerates.
+pub fn r2t_list() -> String {
+    let result = std::panic::catch_unwind(|| {
+        #[cfg(windows)]
+        {
+            match d3d::list() {
+                Ok(list) if list.is_empty() => "OK count=0".to_string(),
+                Ok(list) => format!("OK count={} | {}", list.len(), list.join(" | ")),
+                Err(e) => e,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            "ERR_UNSUPPORTED_PLATFORM".to_string()
+        }
+    })
+    .unwrap_or_else(|_| "ERR_PANIC".into());
+    log::info!("uas:r2t_list -> {result}");
+    truncate_reply(result)
+}
+
+/// Keeps a reply under the engine's output buffer; the log keeps the full text.
+fn truncate_reply(mut reply: String) -> String {
+    const LIMIT: usize = 8000;
+    if reply.len() > LIMIT {
+        let mut cut = LIMIT;
+        while !reply.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        reply.truncate(cut);
+        reply.push_str(" | TRUNCATED (full list in armatak.log)");
+    }
+    reply
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +389,12 @@ mod tests {
         for path in outside {
             assert_eq!(output_path("x", path).unwrap_err(), "ERR_PATH_OUTSIDE_TEMP", "{path}");
         }
+    }
+
+    #[test]
+    fn long_replies_are_truncated() {
+        assert_eq!(truncate_reply("OK".into()), "OK");
+        let long = truncate_reply("x".repeat(9000));
+        assert!(long.len() < 8100 && long.ends_with("armatak.log)"));
     }
 }
