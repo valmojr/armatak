@@ -275,64 +275,9 @@ pub(crate) fn extended_sys_state_packet(system_id: u8, landed: bool) -> Vec<u8> 
 }
 
 pub(crate) fn autopilot_version_packet(system_id: u8, entity_uuid: &str) -> Vec<u8> {
-    let fields = [
-        FieldSpec {
-            ty: "uint64_t",
-            name: "capabilities",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint32_t",
-            name: "flight_sw_version",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint32_t",
-            name: "middleware_sw_version",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint32_t",
-            name: "os_sw_version",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint32_t",
-            name: "board_version",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint8_t",
-            name: "flight_custom_version",
-            array_len: 8,
-        },
-        FieldSpec {
-            ty: "uint8_t",
-            name: "middleware_custom_version",
-            array_len: 8,
-        },
-        FieldSpec {
-            ty: "uint8_t",
-            name: "os_custom_version",
-            array_len: 8,
-        },
-        FieldSpec {
-            ty: "uint16_t",
-            name: "vendor_id",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint16_t",
-            name: "product_id",
-            array_len: 0,
-        },
-        FieldSpec {
-            ty: "uint64_t",
-            name: "uid",
-            array_len: 0,
-        },
-    ];
-    let crc_extra = calculate_crc_extra("AUTOPILOT_VERSION", &fields);
+    // CRC extra of AUTOPILOT_VERSION (common.xml); the tests recompute it
+    // from the field list.
+    const CRC_EXTRA: u8 = 178;
 
     let capabilities = MAV_PROTOCOL_CAPABILITY_MISSION_INT
         | MAV_PROTOCOL_CAPABILITY_COMMAND_INT
@@ -343,21 +288,24 @@ pub(crate) fn autopilot_version_packet(system_id: u8, entity_uuid: &str) -> Vec<
     let uid = uid64_from_uuid(entity_uuid);
     let uid2 = uid2_from_uuid(entity_uuid);
 
+    // Wire order: the 8-byte fields, then 4-, 2- and 1-byte ones, then the
+    // uid2 extension.
     let mut msg = Vec::with_capacity(78);
     msg.extend_from_slice(&capabilities.to_le_bytes());
+    msg.extend_from_slice(&uid.to_le_bytes());
+    // 1.1.0, FIRMWARE_VERSION_TYPE_OFFICIAL.
     msg.extend_from_slice(&0x010100FFu32.to_le_bytes());
     msg.extend_from_slice(&0u32.to_le_bytes());
     msg.extend_from_slice(&0u32.to_le_bytes());
     msg.extend_from_slice(&0u32.to_le_bytes());
-    msg.extend_from_slice(&[0u8; 8]);
-    msg.extend_from_slice(&[0u8; 8]);
-    msg.extend_from_slice(&[0u8; 8]);
     msg.extend_from_slice(&0x5441u16.to_le_bytes());
     msg.extend_from_slice(&0x5541u16.to_le_bytes());
-    msg.extend_from_slice(&uid.to_le_bytes());
+    msg.extend_from_slice(&[0u8; 8]);
+    msg.extend_from_slice(&[0u8; 8]);
+    msg.extend_from_slice(&[0u8; 8]);
     msg.extend_from_slice(&uid2);
 
-    build_v2_packet(system_id, AUTOPILOT_COMPONENT_ID, 148, &msg, crc_extra)
+    build_v2_packet(system_id, AUTOPILOT_COMPONENT_ID, 148, &msg, CRC_EXTRA)
 }
 
 pub(crate) fn home_position_packet(

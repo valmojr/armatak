@@ -10,6 +10,8 @@ mod payload;
 mod send;
 mod state;
 #[cfg(test)]
+mod telemetry_tests;
+#[cfg(test)]
 mod wire;
 
 pub use endpoint::{start_endpoint, stop_endpoint};
