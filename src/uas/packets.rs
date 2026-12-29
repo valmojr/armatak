@@ -332,7 +332,7 @@ pub(crate) fn home_position_packet(
     msg.extend_from_slice(&0f32.to_le_bytes());
     msg.extend_from_slice(&0f32.to_le_bytes());
 
-    build_v2_packet(system_id, AUTOPILOT_COMPONENT_ID, 242, &msg, 85)
+    build_v2_packet(system_id, AUTOPILOT_COMPONENT_ID, 242, &msg, 104)
 }
 
 pub(crate) fn component_heartbeat_packet(
