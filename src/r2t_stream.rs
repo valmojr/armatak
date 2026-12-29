@@ -261,6 +261,204 @@ impl Default for Timings {
     }
 }
 
+struct Shared {
+    name: String,
+    fps: u32,
+    mode: Mode,
+    /// Exact published size; `None` keeps the integer box downscale.
+    out_size: Option<(u32, u32)>,
+    /// KLV over SRT; `None` publishes video only over RTSP.
+    klv: Option<KlvConfig>,
+    stall_ms: std::sync::atomic::AtomicU64,
+    timings: Timings,
+    /// Never logged: may carry credentials.
+    url: String,
+    url_safe: String,
+    stop: AtomicBool,
+    mailbox: Mailbox,
+    status: Mutex<Status>,
+    child: Mutex<Option<Child>>,
+    started: Instant,
+    /// A mirror captures nothing: it publishes the frames of the session
+    /// it follows (see `uas:r2t_cam_follow`).
+    mirror: bool,
+    /// Mirrors fed with each frame this session converts.
+    mirrors: Mutex<Vec<Arc<Shared>>>,
+}
+
+impl Shared {
+    fn new(name: String, fps: u32, mode: Mode, url: String) -> Self {
+        let url_safe = redact_url(&url);
+        Shared {
+            name,
+            fps,
+            mode,
+            out_size: None,
+            klv: None,
+            stall_ms: std::sync::atomic::AtomicU64::new(STALL.as_millis() as u64),
+            timings: Timings::default(),
+            url,
+            url_safe,
+            stop: AtomicBool::new(false),
+            mailbox: Mailbox::default(),
+            status: Mutex::new(Status {
+                state: "starting",
+                ffmpeg: "none",
+                link: "idle",
+                klv: "off",
+                ..Status::default()
+            }),
+            child: Mutex::new(None),
+            started: Instant::now(),
+            mirror: false,
+            mirrors: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn stall(&self) -> Duration {
+        Duration::from_millis(self.stall_ms.load(Ordering::Relaxed))
+    }
+
+    fn tick_age(&self, s: &Status, now: Instant) -> Duration {
+        now.duration_since(s.last_tick.unwrap_or(self.started))
+    }
+
+    /// True when the session is live but no tick arrived within `stall`.
+    fn stalled(&self, s: &Status, now: Instant) -> bool {
+        !self.stopping() && self.tick_age(s, now) > self.stall()
+    }
+
+    /// Publish mode, ticks absent but within the hold: the stream is kept
+    /// alive with the last frame (single-player pause, loading).
+    fn paused(&self, s: &Status, now: Instant) -> bool {
+        self.mode == Mode::Publish
+            && self.stalled(s, now)
+            && self.tick_age(s, now) <= self.stall() + self.timings.pause_hold
+    }
+
+    /// Ticks absent for good: stop ffmpeg.
+    fn expired(&self, s: &Status, now: Instant) -> bool {
+        self.stalled(s, now) && !self.paused(s, now)
+    }
+
+    fn render(&self) -> String {
+        let now = Instant::now();
+        let s = lock(&self.status);
+        let src = s.src.map_or("none".into(), |(w, h, f, n)| {
+            format!(
+                "{w}x{h} fmt={f}({}) samples={n}",
+                crate::r2t::format_name(f)
+            )
+        });
+        let out = s.out.map_or("none".into(), |(w, h)| format!("{w}x{h}"));
+        // A fixed publish size larger than the source is an upscale: the
+        // detail is that of the source (PiP quality sets the texture size).
+        let detail = match (self.out_size, s.converted_src) {
+            (Some((ow, oh)), Some((w, h))) if w > 0 && h > 0 => {
+                let k = (ow as f64 / w as f64).max(oh as f64 / h as f64);
+                if k > 1.001 {
+                    format!("limited_by_source_upscaled_x{k:.2}")
+                } else {
+                    "full".into()
+                }
+            }
+            _ => "n/a".into(),
+        };
+        let lock_avg = if s.lock_n == 0 {
+            0.0
+        } else {
+            s.lock_sum_ms / s.lock_n as f64
+        };
+        let hold_avg = if s.lock_n == 0 {
+            0.0
+        } else {
+            s.hold_sum_ms / s.lock_n as f64
+        };
+        let tick_avg = if s.ticks == 0 {
+            0.0
+        } else {
+            s.tick_sum_ms / s.ticks as f64
+        };
+        let tick_age = s.last_tick.map_or("never".into(), |t| {
+            format!("{:.0}", now.duration_since(t).as_secs_f64() * 1000.0)
+        });
+        let delivering = s
+            .last_delivery
+            .is_some_and(|d| now.duration_since(d) <= self.timings.delivery_recent);
+        let state = if self.paused(&s, now) {
+            "paused_no_ticks"
+        } else if self.stalled(&s, now) {
+            "stalled_no_ticks"
+        } else if self.mode == Mode::Publish && matches!(s.state, "running" | "starting") {
+            // Publishing counts as running only while ffmpeg delivers frames.
+            match (delivering, s.link) {
+                (true, _) => "running",
+                (false, "idle" | "delivering") => "connecting",
+                (false, link) => link,
+            }
+        } else {
+            s.state
+        };
+        format!(
+            "OK state={} mode={} name={} fps_target={} fps_real={:.2} uptime_s={:.1} src={} out={} detail={} last_frame={} calls={} skipped={} ticks={} last_tick_ms_ago={} tick_ms_avg={:.2} tick_ms_max={:.2} read={} foreign={} new={} repeat={} dropped={} keepalive={} gpu_busy={} missing={} sent={} delivered={} size_changes={} lock_ms_avg={:.2} lock_ms_max={:.2} hold_ms_avg={:.2} hold_ms_max={:.2} ffmpeg={} link={} ffmpeg_starts={} klv={} klv_sent={} srt_rexmit={} url={} ffmpeg_last={} last_error={}",
+            state,
+            self.mode.as_str(),
+            self.name,
+            self.fps,
+            delivery_fps(&s.delivery_samples, now),
+            now.duration_since(self.started).as_secs_f64(),
+            src,
+            out,
+            detail,
+            s.last_frame.map_or("none".into(), frame_text),
+            s.calls,
+            s.skipped,
+            s.ticks,
+            tick_age,
+            tick_avg,
+            s.tick_max_ms,
+            s.read,
+            s.foreign,
+            s.new,
+            s.repeat,
+            s.dropped,
+            s.keepalive,
+            s.gpu_busy,
+            s.missing,
+            s.sent,
+            s.delivered,
+            s.size_changes,
+            lock_avg,
+            s.lock_max_ms,
+            hold_avg,
+            s.hold_max_ms,
+            s.ffmpeg,
+            s.link,
+            s.ffmpeg_starts,
+            s.klv,
+            s.klv_sent,
+            s.srt_rexmit,
+            self.url_safe,
+            s.ffmpeg_last.as_deref().unwrap_or("none"),
+            s.last_error.as_deref().unwrap_or("none"),
+        )
+    }
+
+    /// Kills ffmpeg if running and records how it ended.
+    fn kill_child(&self) {
+        let child = lock(&self.child).take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+            lock(&self.status).ffmpeg = "stopped";
+        }
+    }
+}
+
 // ---------------------------------------------------------------- validation
 
 /// Accepts `rtsp://` or `rtsps://` URLs made of printable ASCII, with a host.
