@@ -407,6 +407,7 @@ pub(crate) fn camera_information_packet_for_component(
     component_id: u8,
     callsign: &str,
     gimbal_device_id: u8,
+    format: StreamFormat,
 ) -> Vec<u8> {
     let vendor = fixed_string::<32>("ArmaTAK");
     let model = fixed_string::<32>(callsign);
@@ -424,8 +425,8 @@ pub(crate) fn camera_information_packet_for_component(
     msg.extend_from_slice(&6.4f32.to_le_bytes());
     msg.extend_from_slice(&4.8f32.to_le_bytes());
     msg.extend_from_slice(&flags.to_le_bytes());
-    msg.extend_from_slice(&1280u16.to_le_bytes());
-    msg.extend_from_slice(&720u16.to_le_bytes());
+    msg.extend_from_slice(&format.width.to_le_bytes());
+    msg.extend_from_slice(&format.height.to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
     msg.extend_from_slice(&vendor);
     msg.extend_from_slice(&model);
@@ -446,6 +447,7 @@ pub(crate) fn video_stream_information_packet_for_component(
     stream_id: u8,
     stream_count: u8,
     thermal: bool,
+    format: StreamFormat,
 ) -> Vec<u8> {
     let stream_type = if video_uri.starts_with("rtsp://") {
         VIDEO_STREAM_TYPE_RTSP
@@ -463,12 +465,13 @@ pub(crate) fn video_stream_information_packet_for_component(
     let uri = fixed_string::<160>(video_uri);
     let flags = VIDEO_STREAM_STATUS_FLAGS_RUNNING | if thermal { 2 } else { 0 };
 
+    // Bitrate 0: unknown (x264 runs without a bitrate target).
     let mut msg = Vec::with_capacity(208);
-    msg.extend_from_slice(&30f32.to_le_bytes());
-    msg.extend_from_slice(&4_000_000u32.to_le_bytes());
+    msg.extend_from_slice(&format.fps.to_le_bytes());
+    msg.extend_from_slice(&0u32.to_le_bytes());
     msg.extend_from_slice(&flags.to_le_bytes());
-    msg.extend_from_slice(&1280u16.to_le_bytes());
-    msg.extend_from_slice(&720u16.to_le_bytes());
+    msg.extend_from_slice(&format.width.to_le_bytes());
+    msg.extend_from_slice(&format.height.to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
     msg.extend_from_slice(&(hfov_deg.clamp(1.0, 360.0).round() as u16).to_le_bytes());
     msg.push(stream_id);
@@ -488,14 +491,15 @@ pub(crate) fn video_stream_status_packet_for_component(
     hfov_deg: f32,
     stream_id: u8,
     thermal: bool,
+    format: StreamFormat,
 ) -> Vec<u8> {
     let flags = VIDEO_STREAM_STATUS_FLAGS_RUNNING | if thermal { 2 } else { 0 };
     let mut msg = Vec::with_capacity(19);
-    msg.extend_from_slice(&30f32.to_le_bytes());
-    msg.extend_from_slice(&4_000_000u32.to_le_bytes());
+    msg.extend_from_slice(&format.fps.to_le_bytes());
+    msg.extend_from_slice(&0u32.to_le_bytes());
     msg.extend_from_slice(&flags.to_le_bytes());
-    msg.extend_from_slice(&1280u16.to_le_bytes());
-    msg.extend_from_slice(&720u16.to_le_bytes());
+    msg.extend_from_slice(&format.width.to_le_bytes());
+    msg.extend_from_slice(&format.height.to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
     msg.extend_from_slice(&(hfov_deg.clamp(1.0, 360.0).round() as u16).to_le_bytes());
     msg.push(stream_id);

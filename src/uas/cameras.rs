@@ -164,6 +164,106 @@ impl CameraSet {
         }
     }
 
+    pub(crate) fn information(&self, system_id: u8, v: &CameraView) -> Vec<u8> {
+        camera_information_packet_for_component(
+            system_id,
+            v.component,
+            &v.name,
+            v.gimbal_device,
+            self.format,
+        )
+    }
+
+    /// VIDEO_STREAM_INFORMATION, if the URI is one ATAK can open.
+    pub(crate) fn stream_information(&self, system_id: u8, v: &CameraView) -> Option<Vec<u8>> {
+        super::identity::should_send_video_stream_information(&v.uri).then(|| {
+            video_stream_information_packet_for_component(
+                system_id,
+                v.component,
+                &v.name,
+                &v.uri,
+                v.hfov_deg,
+                STREAM_ID,
+                1,
+                false,
+                self.format,
+            )
+        })
+    }
+
+    pub(crate) fn stream_status(&self, system_id: u8, v: &CameraView) -> Vec<u8> {
+        video_stream_status_packet_for_component(
+            system_id,
+            v.component,
+            v.hfov_deg,
+            STREAM_ID,
+            false,
+            self.format,
+        )
+    }
+
+    pub(crate) fn orientation(&self, system_id: u8, v: &CameraView) -> Vec<u8> {
+        mount_orientation_packet_for_component(
+            system_id,
+            v.component,
+            v.roll_deg,
+            v.pitch_deg,
+            normalize_signed_deg(v.yaw_deg - self.heading_deg),
+            v.yaw_deg,
+        )
+    }
+
+    pub(crate) fn fov_status(&self, system_id: u8, v: &CameraView) -> Vec<u8> {
+        camera_fov_status_packet_for_component(
+            system_id,
+            v.component,
+            self.position.0,
+            self.position.1,
+            self.position.2,
+            v.image.0,
+            v.image.1,
+            v.image.2,
+            v.roll_deg,
+            v.pitch_deg,
+            v.yaw_deg,
+            v.hfov_deg,
+            v.vfov_deg,
+        )
+    }
+
+    /// MOUNT_STATUS describes the gimbal: the turret when there is one,
+    /// else the driver camera fixed to the body.
+    pub(crate) fn mount_status(&self, system_id: u8) -> Vec<u8> {
+        let v = self
+            .get(TURRET_CAMERA_COMPONENT_ID)
+            .or_else(|| self.views.first());
+        match v {
+            Some(v) => mount_status_packet(
+                system_id,
+                v.pitch_deg,
+                v.roll_deg,
+                normalize_signed_deg(v.yaw_deg - self.heading_deg),
+            ),
+            None => mount_status_packet(system_id, 0.0, 0.0, 0.0),
+        }
+    }
+
+    /// Everything one broadcast says about the cameras, per component.
+    pub(crate) fn broadcast(&self, system_id: u8) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for v in &self.views {
+            packets.push(component_heartbeat_packet(system_id, v.component, MAV_TYPE_CAMERA));
+            packets.push(self.information(system_id, v));
+            packets.push(self.orientation(system_id, v));
+            packets.push(self.fov_status(system_id, v));
+            if let Some(info) = self.stream_information(system_id, v) {
+                packets.push(info);
+                packets.push(self.stream_status(system_id, v));
+            }
+        }
+        packets.push(self.mount_status(system_id));
+        packets
+    }
 }
 
 pub(crate) fn normalize_signed_deg(value: f32) -> f32 {

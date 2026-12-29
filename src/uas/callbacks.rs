@@ -3,16 +3,12 @@ pub(crate) struct MavlinkCallbackEvent {
     pub data: String,
 }
 
-use super::constants::{AUTOPILOT_COMPONENT_ID, CAMERA_COMPONENT_ID, TURRET_CAMERA_COMPONENT_ID};
-use super::identity::should_send_video_stream_information;
+use super::constants::AUTOPILOT_COMPONENT_ID;
 use super::packets::{
-    autopilot_version_packet, camera_fov_status_packet_for_component,
-    camera_information_packet_for_component, command_ack_packet, gimbal_manager_information_packet,
+    autopilot_version_packet, command_ack_packet, gimbal_manager_information_packet,
     home_position_packet, mission_ack_packet, mission_request_int_packet,
-    mount_orientation_packet_for_component, mount_status_packet,
-    video_stream_information_packet_for_component, video_stream_status_packet_for_component,
 };
-use super::state::{latest_system, set_active_camera, set_home};
+use super::state::{latest_system, set_home, set_selected_camera};
 use log::info;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -65,6 +61,8 @@ pub(crate) fn mav_cmd_name(command_id: u16) -> &'static str {
         511 => "SET_MESSAGE_INTERVAL",
         512 => "REQUEST_MESSAGE",
         521 => "REQUEST_CAMERA_INFORMATION",
+        527 => "REQUEST_CAMERA_CAPTURE_STATUS",
+        534 => "SET_CAMERA_SOURCE",
         2502 => "VIDEO_START_STREAMING",
         2503 => "VIDEO_STOP_STREAMING",
         2504 => "REQUEST_VIDEO_STREAM_INFORMATION",
@@ -531,7 +529,11 @@ fn command_long_response_packets(payload: &[u8]) -> Vec<Vec<u8>> {
     match command {
         512 => {
             let requested_message = read_f32(payload, 0).unwrap_or(0.0).round() as u32;
-            packets.extend(requested_message_packets(target_system, requested_message));
+            packets.extend(requested_message_packets(
+                target_system,
+                target_component,
+                requested_message,
+            ));
         }
         179 => {
             if target_system != 0 {
@@ -553,63 +555,60 @@ fn command_long_response_packets(payload: &[u8]) -> Vec<Vec<u8>> {
                 }
             }
         }
+        // Discovery: answered for the camera addressed, never a selection.
         521 => {
             if let Some(system) = latest_system(target_system) {
-                let camera_component =
-                    camera_component_for_target(target_component, system.has_turret_camera);
-                set_active_camera(target_system, camera_component);
-                info!(
-                    "MAVLink camera selection command={} target_system={} target_component={} resolved_camera_component={}",
-                    command, target_system, target_component, camera_component
-                );
-                packets.push(camera_information_packet_for_component(
-                    target_system,
-                    camera_component,
-                    &camera_name(&system.callsign, camera_component, system.has_turret_camera),
-                    gimbal_device_for_target(target_component, system.has_turret_camera),
-                ));
-            }
-        }
-        2502 | 2503 | 2505 => {
-            if let Some(system) = latest_system(target_system) {
-                let camera_component =
-                    camera_component_for_target(target_component, system.has_turret_camera);
-                set_active_camera(target_system, camera_component);
-                info!(
-                    "MAVLink camera selection command={} target_system={} target_component={} resolved_camera_component={}",
-                    command, target_system, target_component, camera_component
-                );
-                packets.push(video_stream_status_packet_for_component(
-                    target_system,
-                    camera_component,
-                    system.hfov_deg,
-                    1,
-                    false,
-                ));
+                for v in system.cameras.target(target_component) {
+                    packets.push(system.cameras.information(target_system, v));
+                }
             }
         }
         2504 => {
             if let Some(system) = latest_system(target_system) {
-                if should_send_video_stream_information(&system.video_uri) {
-                    let camera_component =
-                        camera_component_for_target(target_component, system.has_turret_camera);
-                    set_active_camera(target_system, camera_component);
-                    info!(
-                        "MAVLink camera selection command={} target_system={} target_component={} resolved_camera_component={}",
-                        command, target_system, target_component, camera_component
-                    );
-                    packets.push(video_stream_information_packet_for_component(
-                        target_system,
-                        camera_component,
-                        &camera_name(&system.callsign, camera_component, system.has_turret_camera),
-                        &system.video_uri,
-                        system.hfov_deg,
-                        1,
-                        1,
-                        false,
-                    ));
+                for v in system.cameras.target(target_component) {
+                    packets.extend(system.cameras.stream_information(target_system, v));
                 }
             }
+        }
+        2505 => {
+            if let Some(system) = latest_system(target_system) {
+                for v in system.cameras.target(target_component) {
+                    packets.push(system.cameras.stream_status(target_system, v));
+                }
+            }
+        }
+        // UAS Tool's Switch Camera: STOP to the old component, then START
+        // to the new one. Each camera has its own URI, so the ground station
+        // switches by opening it; this only records and logs the choice.
+        2502 => {
+            if let Some(system) = latest_system(target_system) {
+                match system.cameras.get(target_component) {
+                    Some(v) => {
+                        set_selected_camera(target_system, v.component);
+                        info!(
+                            "MAVLink camera selected: sysid={} component={} ({}) stream={} uri={}",
+                            target_system,
+                            v.component,
+                            v.name,
+                            read_f32(payload, 0).unwrap_or(0.0),
+                            v.uri
+                        );
+                        packets.push(system.cameras.stream_status(target_system, v));
+                    }
+                    None => info!(
+                        "MAVLink VIDEO_START_STREAMING for unknown camera sysid={} component={}",
+                        target_system, target_component
+                    ),
+                }
+            }
+        }
+        2503 => {
+            info!(
+                "MAVLink VIDEO_STOP_STREAMING sysid={} component={} stream={} (the stream keeps running for other viewers)",
+                target_system,
+                target_component,
+                read_f32(payload, 0).unwrap_or(0.0)
+            );
         }
         _ => {}
     }
@@ -789,10 +788,18 @@ fn set_home_position_response_packets(payload: &[u8]) -> Vec<Vec<u8>> {
     Vec::new()
 }
 
-fn requested_message_packets(system_id: u8, requested_message: u32) -> Vec<Vec<u8>> {
+/// REQUEST_MESSAGE answers. Camera messages come from the component they
+/// describe; a request to the autopilot (or broadcast) gets every camera.
+fn requested_message_packets(
+    system_id: u8,
+    target_component: u8,
+    requested_message: u32,
+) -> Vec<Vec<u8>> {
     let Some(system) = latest_system(system_id) else {
         return Vec::new();
     };
+    let cameras = &system.cameras;
+    let views = cameras.target(target_component);
 
     match requested_message {
         148 => vec![autopilot_version_packet(
@@ -806,220 +813,28 @@ fn requested_message_packets(system_id: u8, requested_message: u32) -> Vec<Vec<u
             system.home_alt_msl_m,
             system.heading_deg,
         )],
-        259 => {
-            let mut packets = vec![camera_information_packet_for_component(
-                system_id,
-                CAMERA_COMPONENT_ID,
-                &camera_name(
-                    &system.callsign,
-                    CAMERA_COMPONENT_ID,
-                    system.has_turret_camera,
-                ),
-                0,
-            )];
-            if system.has_turret_camera {
-                packets.push(camera_information_packet_for_component(
-                    system_id,
-                    TURRET_CAMERA_COMPONENT_ID,
-                    &camera_name(&system.callsign, TURRET_CAMERA_COMPONENT_ID, true),
-                    super::constants::GIMBAL_COMPONENT_ID,
-                ));
-            }
-            packets
-        }
-        269 => {
-            if should_send_video_stream_information(&system.video_uri) {
-                let mut packets = vec![video_stream_information_packet_for_component(
-                    system_id,
-                    CAMERA_COMPONENT_ID,
-                    &camera_name(
-                        &system.callsign,
-                        CAMERA_COMPONENT_ID,
-                        system.has_turret_camera,
-                    ),
-                    &system.video_uri,
-                    system.hfov_deg,
-                    1,
-                    1,
-                    false,
-                )];
-                if system.has_turret_camera {
-                    packets.push(video_stream_information_packet_for_component(
-                        system_id,
-                        TURRET_CAMERA_COMPONENT_ID,
-                        &camera_name(&system.callsign, TURRET_CAMERA_COMPONENT_ID, true),
-                        &system.video_uri,
-                        system.hfov_deg,
-                        1,
-                        1,
-                        false,
-                    ));
-                }
-                packets
-            } else {
-                Vec::new()
-            }
-        }
-        270 => {
-            let mut packets = vec![video_stream_status_packet_for_component(
-                system_id,
-                CAMERA_COMPONENT_ID,
-                system.hfov_deg,
-                1,
-                false,
-            )];
-            if system.has_turret_camera {
-                packets.push(video_stream_status_packet_for_component(
-                    system_id,
-                    TURRET_CAMERA_COMPONENT_ID,
-                    system.hfov_deg,
-                    1,
-                    false,
-                ));
-            }
-            packets
-        }
-        265 => {
-            let mut packets = vec![mount_orientation_packet_for_component(
-                system_id,
-                CAMERA_COMPONENT_ID,
-                0.0,
-                system.fpv_pitch_deg,
-                0.0,
-                system.fpv_yaw_deg,
-            )];
-            if system.has_turret_camera {
-                packets.push(mount_orientation_packet_for_component(
-                    system_id,
-                    TURRET_CAMERA_COMPONENT_ID,
-                    0.0,
-                    system.gimbal_pitch_deg,
-                    normalize_signed_deg(system.gimbal_yaw_deg - system.fpv_yaw_deg),
-                    system.gimbal_yaw_deg,
-                ));
-            }
-            packets
-        }
-        271 => {
-            let (fpv_image_lat, fpv_image_lon, fpv_image_alt) = fpv_image_point(
-                system.lat_deg,
-                system.lon_deg,
-                system.alt_msl_m,
-                system.rel_alt_m,
-                system.fpv_pitch_deg,
-                system.fpv_yaw_deg,
-            );
-            let mut packets = vec![camera_fov_status_packet_for_component(
-                system_id,
-                CAMERA_COMPONENT_ID,
-                system.lat_deg,
-                system.lon_deg,
-                system.alt_msl_m,
-                fpv_image_lat,
-                fpv_image_lon,
-                fpv_image_alt,
-                0.0,
-                system.fpv_pitch_deg,
-                system.fpv_yaw_deg,
-                system.hfov_deg,
-                system.vfov_deg,
-            )];
-            if system.has_turret_camera {
-                packets.push(camera_fov_status_packet_for_component(
-                    system_id,
-                    TURRET_CAMERA_COMPONENT_ID,
-                    system.lat_deg,
-                    system.lon_deg,
-                    system.alt_msl_m,
-                    system.image_lat_deg,
-                    system.image_lon_deg,
-                    system.image_alt_msl_m,
-                    0.0,
-                    system.gimbal_pitch_deg,
-                    system.gimbal_yaw_deg,
-                    system.hfov_deg,
-                    system.vfov_deg,
-                ));
-            }
-            packets
-        }
-        158 => {
-            let active_component = if system.has_turret_camera {
-                system.active_camera_component
-            } else {
-                CAMERA_COMPONENT_ID
-            };
-            let (pitch, roll, relative_yaw) = if active_component == TURRET_CAMERA_COMPONENT_ID {
-                (
-                    system.gimbal_pitch_deg,
-                    0.0,
-                    normalize_signed_deg(system.gimbal_yaw_deg - system.fpv_yaw_deg),
-                )
-            } else {
-                (system.fpv_pitch_deg, 0.0, 0.0)
-            };
-            vec![mount_status_packet(system_id, pitch, roll, relative_yaw)]
-        }
+        259 => views
+            .iter()
+            .map(|v| cameras.information(system_id, v))
+            .collect(),
+        269 => views
+            .iter()
+            .filter_map(|v| cameras.stream_information(system_id, v))
+            .collect(),
+        270 => views
+            .iter()
+            .map(|v| cameras.stream_status(system_id, v))
+            .collect(),
+        265 => views
+            .iter()
+            .map(|v| cameras.orientation(system_id, v))
+            .collect(),
+        271 => views
+            .iter()
+            .map(|v| cameras.fov_status(system_id, v))
+            .collect(),
+        158 => vec![cameras.mount_status(system_id)],
         280 => vec![gimbal_manager_information_packet(system_id)],
         _ => Vec::new(),
     }
-}
-
-fn camera_component_for_target(target_component: u8, has_turret_camera: bool) -> u8 {
-    if has_turret_camera && target_component == TURRET_CAMERA_COMPONENT_ID {
-        TURRET_CAMERA_COMPONENT_ID
-    } else {
-        CAMERA_COMPONENT_ID
-    }
-}
-
-fn gimbal_device_for_target(target_component: u8, has_turret_camera: bool) -> u8 {
-    if has_turret_camera && target_component == TURRET_CAMERA_COMPONENT_ID {
-        super::constants::GIMBAL_COMPONENT_ID
-    } else {
-        0
-    }
-}
-
-fn camera_name(callsign: &str, component_id: u8, has_turret_camera: bool) -> String {
-    if has_turret_camera && component_id == TURRET_CAMERA_COMPONENT_ID {
-        format!("{callsign} Turret")
-    } else {
-        format!("{callsign} FPV")
-    }
-}
-
-fn normalize_signed_deg(value: f32) -> f32 {
-    let normalized = ((value % 360.0) + 360.0) % 360.0;
-    if normalized > 180.0 {
-        normalized - 360.0
-    } else {
-        normalized
-    }
-}
-
-fn fpv_image_point(
-    lat_deg: f64,
-    lon_deg: f64,
-    alt_msl_m: f32,
-    rel_alt_m: f32,
-    pitch_deg: f32,
-    yaw_deg: f32,
-) -> (f64, f64, f32) {
-    let pitch_rad = pitch_deg.to_radians();
-    let vertical = (-pitch_rad.sin()).max(0.01);
-    let slant_m = (rel_alt_m.max(1.0) / vertical).clamp(1.0, 15_000.0);
-    let ground_m = slant_m * pitch_rad.cos().abs();
-    let yaw_rad = yaw_deg.to_radians();
-    let north_m = ground_m * yaw_rad.cos();
-    let east_m = ground_m * yaw_rad.sin();
-    let lat_rad = lat_deg.to_radians();
-    let meters_per_degree_lat = 111_320.0;
-    let meters_per_degree_lon = (111_320.0 * lat_rad.cos().abs()).max(1.0);
-
-    (
-        lat_deg + north_m as f64 / meters_per_degree_lat,
-        lon_deg + east_m as f64 / meters_per_degree_lon,
-        alt_msl_m - rel_alt_m,
-    )
 }
