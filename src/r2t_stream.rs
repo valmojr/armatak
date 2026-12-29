@@ -4542,6 +4542,266 @@ mod klv_net_tests {
         )
     }
 
+    /// Tags of one ST 0601 packet whose checksum is right, else `None`.
+    fn tags(unit: &[u8]) -> Option<HashMap<u8, Vec<u8>>> {
+        if unit.len() < 19 || unit[..16] != st0601::UAS_LS_KEY {
+            return None;
+        }
+        let (len, mut p) = match unit[16] {
+            n if n < 0x80 => (n as usize, 17),
+            0x81 => (unit[17] as usize, 18),
+            0x82 => (u16::from_be_bytes([unit[17], unit[18]]) as usize, 19),
+            _ => return None,
+        };
+        if p + len != unit.len() {
+            return None;
+        }
+        let sum = u16::from_be_bytes([unit[unit.len() - 2], unit[unit.len() - 1]]);
+        if st0601::checksum(&unit[..unit.len() - 2]) != sum {
+            return None;
+        }
+        let mut out = HashMap::new();
+        while p + 2 <= unit.len() {
+            let (t, l) = (unit[p], unit[p + 1] as usize);
+            out.insert(t, unit.get(p + 2..p + 2 + l)?.to_vec());
+            p += 2 + l;
+        }
+        Some(out)
+    }
+
+    fn timestamp(t: &HashMap<u8, Vec<u8>>) -> u64 {
+        u64::from_be_bytes(t[&2].as_slice().try_into().unwrap())
+    }
+
+    /// Heading class 0..7 from tag 5.
+    fn heading_class(t: &HashMap<u8, Vec<u8>>) -> u32 {
+        let v = u16::from_be_bytes([t[&5][0], t[&5][1]]) as f64 * 360.0 / 65535.0;
+        ((v / 45.0).round() as u32) % 8
+    }
+
+    /// What an RTSP client like ATAK's receives: DESCRIBE, SETUP of every
+    /// track over TCP, PLAY, then for `secs` the RTP packets of each track:
+    /// (SDP, PLAY response, per track media name and (timestamp, marker,
+    /// payload)).
+    #[allow(clippy::type_complexity)]
+    fn rtsp_rtp(port: u16, path: &str, secs: f64) -> (String, String, Vec<(String, Vec<(u32, bool, Vec<u8>)>)>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let base = format!("rtsp://127.0.0.1:{port}/{path}");
+        let mut cseq = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut request = |s: &mut TcpStream, buf: &mut Vec<u8>, line: String, extra: &str| -> (String, String) {
+            cseq += 1;
+            s.write_all(format!("{line} RTSP/1.0\r\nCSeq: {cseq}\r\n{extra}\r\n").as_bytes())
+                .unwrap();
+            loop {
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let clen = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + clen {
+                        let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + clen]).to_string();
+                        buf.drain(..end + 4 + clen);
+                        return (head, body);
+                    }
+                }
+                let mut chunk = [0u8; 4096];
+                let n = s.read(&mut chunk).unwrap();
+                assert!(n > 0, "RTSP connection closed");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        };
+        let (_, sdp) = request(&mut s, &mut buf, format!("DESCRIBE {base}"), "Accept: application/sdp\r\n");
+        let mut medias: Vec<(String, String)> = Vec::new();
+        for l in sdp.lines() {
+            if let Some(m) = l.strip_prefix("m=") {
+                medias.push((m.split(' ').next().unwrap_or("").to_string(), String::new()));
+            } else if let (Some(c), Some(last)) = (l.strip_prefix("a=control:"), medias.last_mut()) {
+                last.1 = c.trim().to_string();
+            }
+        }
+        let mut session = String::new();
+        for (i, (_, control)) in medias.iter().enumerate() {
+            let url = if control.starts_with("rtsp://") {
+                control.clone()
+            } else {
+                format!("{base}/{control}")
+            };
+            let extra = format!(
+                "Transport: RTP/AVP/TCP;unicast;interleaved={}-{}\r\n{}",
+                2 * i,
+                2 * i + 1,
+                if session.is_empty() { String::new() } else { format!("Session: {session}\r\n") }
+            );
+            let (head, _) = request(&mut s, &mut buf, format!("SETUP {url}"), &extra);
+            if let Some(v) = head.lines().find_map(|l| l.strip_prefix("Session:")) {
+                session = v.trim().split(';').next().unwrap().to_string();
+            }
+        }
+        let (play, _) = request(&mut s, &mut buf, format!("PLAY {base}"), &format!("Session: {session}\r\nRange: npt=0.000-\r\n"));
+        let mut tracks: Vec<(String, Vec<(u32, bool, Vec<u8>)>)> =
+            medias.iter().map(|(m, _)| (m.clone(), Vec::new())).collect();
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < secs {
+            while buf.len() >= 4 && buf[0] == b'$' {
+                let ch = buf[1] as usize;
+                let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let pkt = buf[4..4 + len].to_vec();
+                buf.drain(..4 + len);
+                if ch % 2 == 0 && ch / 2 < tracks.len() && pkt.len() >= 12 {
+                    let cc = (pkt[0] & 0x0F) as usize;
+                    let marker = pkt[1] & 0x80 != 0;
+                    let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                    tracks[ch / 2].1.push((ts, marker, pkt[12 + 4 * cc..].to_vec()));
+                }
+            }
+            let mut chunk = [0u8; 65536];
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        (sdp, play, tracks)
+    }
+
+    /// Frames with metadata go in; an SRT reader and an ATAK-like RTSP
+    /// reader come out. Every KLV unit is a whole, valid ST 0601 packet in
+    /// one RTP packet, at a video timestamp; the SRT readback has each
+    /// access unit with the KLV of the same frame at the same PTS (picture
+    /// gray level and KLV heading agree); jmisb input is written.
+    #[test]
+    #[ignore]
+    fn klv_frames_pair_through_own_mediamtx() {
+        let rig = Rig::new("klvpair");
+        let enc = start_encoder(&rig.sh);
+        let mut id = 0;
+        let mut sent = Vec::new();
+        let up = Instant::now();
+        while field(&rig.sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed(&rig.sh, W, H, 0.5, &mut id, &mut sent);
+        }
+        let back_ts = rig.dir.join("srt-readback.ts");
+        let mut srt_reader = rig.srt_reader(&back_ts);
+        let rtsp = {
+            let (port, path) = (rig.rtsp, rig.path.clone());
+            std::thread::spawn(move || rtsp_rtp(port, &path, 8.0))
+        };
+        feed(&rig.sh, W, H, 10.0, &mut id, &mut sent);
+        let st = rig.sh.render();
+        let (sdp, play, tracks) = rtsp.join().unwrap();
+        let _ = srt_reader.kill();
+        let _ = srt_reader.wait();
+        stop(&rig.sh, enc);
+        println!("KLV status: {st}");
+        assert_eq!(field(&st, "klv"), "srt", "{st}");
+        assert_eq!(field(&st, "out"), "1024x576", "{st}");
+        assert_eq!(field(&st, "ffmpeg_starts"), "1", "{st}");
+
+        // ATAK's side: RTSP.
+        let media: Vec<&str> = sdp.lines().filter(|l| l.starts_with("m=") || l.starts_with("a=rtpmap")).collect();
+        println!("RTSP SDP media: {media:?}");
+        println!("RTSP PLAY: {}", play.replace("\r\n", " | "));
+        assert!(sdp.to_ascii_lowercase().contains("smpte336m/90000"), "{sdp}");
+        let video = &tracks.iter().find(|t| t.0 == "video").expect("video track").1;
+        let klv = &tracks.iter().find(|t| t.0 == "application").expect("KLV track").1;
+        let video_ts: std::collections::BTreeSet<u32> = video.iter().map(|p| p.0).collect();
+        let whole = klv.iter().filter(|p| tags(&p.2).is_some()).count();
+        println!(
+            "RTSP: {} video RTP packets in {} access units, {} KLV RTP packets, {} of them a whole ST 0601 packet with a valid checksum, markers set {}",
+            video.len(),
+            video_ts.len(),
+            klv.len(),
+            whole,
+            klv.iter().filter(|p| p.1).count()
+        );
+        assert!(klv.len() >= 80, "KLV packets {}", klv.len());
+        assert_eq!(whole, klv.len(), "a KLV unit was split or damaged");
+        // Same clock: the KLV timestamps are video timestamps, up to the
+        // per-track random offset.
+        let mut offsets: HashMap<u32, usize> = HashMap::new();
+        for k in klv {
+            for v in &video_ts {
+                *offsets.entry(k.0.wrapping_sub(*v)).or_default() += 1;
+            }
+        }
+        let (offset, _) = offsets.into_iter().max_by_key(|(_, n)| *n).unwrap();
+        let aligned = klv.iter().filter(|k| video_ts.contains(&k.0.wrapping_sub(offset))).count();
+        println!("RTSP: {aligned} of {} KLV units at a video access unit timestamp (track offset {offset})", klv.len());
+        assert!(aligned * 100 >= klv.len() * 95, "{aligned} of {}", klv.len());
+
+        // Pairing: SRT readback, PTS by PTS, picture against KLV.
+        let ts = std::fs::read(&back_ts).expect("SRT readback");
+        let d = demux(&ts);
+        let decoded = Command::new(ffmpeg_program())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&back_ts)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let frames: Vec<f64> = decoded
+            .chunks_exact((W * H) as usize)
+            .map(|f| f.iter().map(|&b| b as f64).sum::<f64>() / f.len() as f64)
+            .collect();
+        println!(
+            "SRT readback: stream_type {:?} KLVA {}, {} video PTS, {} decoded pictures, {} KLV units",
+            d.klv_stream_type,
+            d.klva_descriptor,
+            d.video_pts.len(),
+            frames.len(),
+            d.klv.len()
+        );
+        assert_eq!(d.klv_stream_type, Some(0x15));
+        assert!(d.klva_descriptor);
+        assert_eq!(frames.len(), d.video_pts.len(), "decoded pictures vs access units");
+        // A new reader gets video from the next IDR and KLV at once: extra
+        // units only before the first picture, none missing after it.
+        let first = *d.video_pts.iter().min().unwrap();
+        let last = *d.video_pts.iter().max().unwrap();
+        let early = d.klv.iter().filter(|(p, _)| *p < first).count();
+        let inside = d.klv.iter().filter(|(p, _)| (first..=last).contains(p)).count();
+        println!("SRT readback: {early} KLV units before the first picture, {inside} within the pictures");
+        assert_eq!(inside, d.video_pts.len());
+        let by_pts: HashMap<u64, &Vec<u8>> = d.klv.iter().map(|(p, u)| (*p, u)).collect();
+        let (mut matched, mut agree, mut worst) = (0, 0, 0.0f64);
+        for (pts, gray) in d.video_pts.iter().zip(&frames) {
+            let Some(t) = by_pts.get(pts).and_then(|u| tags(u)) else { continue };
+            matched += 1;
+            let class = ((gray - 40.0) / 25.0).round() as u32 % 8;
+            worst = worst.max((gray - (40.0 + 25.0 * class as f64)).abs());
+            agree += (class == heading_class(&t)) as usize;
+        }
+        println!(
+            "SRT readback: {matched} of {} pictures have a KLV unit at their PTS; picture and KLV agree on {agree} of them (largest gray error {worst:.2})",
+            frames.len()
+        );
+        assert!(matched * 100 >= frames.len() * 95, "{matched} of {}", frames.len());
+        assert_eq!(agree, matched);
+
+        // jmisb input: the units read back and the values sent.
+        let mut bin = Vec::new();
+        for (_, u) in &d.klv {
+            bin.extend_from_slice(u);
+        }
+        std::fs::write(rig.dir.join("back-klv.bin"), bin).unwrap();
+        let aspect = W as f64 / H as f64;
+        let map = crate::klv::frame::tests::altis();
+        let mut csv = String::from(CSV_HEADER);
+        csv.push('\n');
+        for (n, m) in sent.iter().enumerate() {
+            csv.push_str(&csv_line(n as u64, 0, m.utc_us, &m.to_uas(&map, &labels(), aspect)));
+            csv.push('\n');
+        }
+        std::fs::write(rig.dir.join("expected.csv"), csv).unwrap();
+        println!("files in {}", rig.dir.display());
+    }
+
     /// `source_size_change_keeps_the_same_reader` on the KLV path: one RTSP
     /// reader through 512, 2048 and 1024 sources, one ffmpeg, KLV all along.
     #[test]
