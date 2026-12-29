@@ -35,6 +35,90 @@ const METADATA_DESCRIPTOR: [u8; 11] = [
 /// metadata_STD_descriptor (tag 0x27): leak rates and buffer size of 0.
 const METADATA_STD_DESCRIPTOR: [u8; 11] = [0x27, 9, 0xC0, 0, 0, 0xC0, 0, 0, 0xC0, 0, 0];
 
+/// One access unit with its metadata, as handed to the muxer.
+pub(crate) struct TsFrame<'a> {
+    /// H.264 Annex B access unit; it should start with an access unit delimiter.
+    pub access_unit: &'a [u8],
+    pub keyframe: bool,
+    /// Presentation time, 90 kHz, 33 bits used.
+    pub pts_90k: u64,
+    /// Program clock at the moment of sending, 27 MHz.
+    pub pcr_27m: u64,
+    /// One ST 0601 packet for this frame, sent with the same PTS.
+    pub klv: Option<&'a [u8]>,
+}
+
+#[derive(Default)]
+pub(crate) struct TsMuxer {
+    cc_pat: u8,
+    cc_pmt: u8,
+    cc_video: u8,
+    cc_klv: u8,
+    frames_since_psi: u32,
+    psi_sent: bool,
+}
+
+impl TsMuxer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends the TS packets of one frame to `out`. The output is always a
+    /// whole number of 188-byte packets.
+    pub(crate) fn mux(&mut self, frame: &TsFrame, out: &mut Vec<u8>) {
+        if frame.keyframe || !self.psi_sent || self.frames_since_psi >= PSI_INTERVAL_FRAMES {
+            self.write_psi(out);
+            self.frames_since_psi = 0;
+            self.psi_sent = true;
+        }
+        self.frames_since_psi += 1;
+
+        let mut pes = pes_header(STREAM_ID_VIDEO, frame.pts_90k, None);
+        pes.extend_from_slice(frame.access_unit);
+        write_pes(
+            out,
+            VIDEO_PID,
+            &mut self.cc_video,
+            &pes,
+            Some(frame.pcr_27m),
+            frame.keyframe,
+        );
+
+        if let Some(klv) = frame.klv {
+            let cell = metadata_au_cell(klv);
+            let mut pes = pes_header(STREAM_ID_METADATA, frame.pts_90k, Some(cell.len()));
+            pes.extend_from_slice(&cell);
+            write_pes(out, KLV_PID, &mut self.cc_klv, &pes, None, false);
+        }
+    }
+
+    fn write_psi(&mut self, out: &mut Vec<u8>) {
+        // PAT: one program.
+        let mut pat = vec![0x00, 0xB0, 0, 0x00, 0x01, 0xC1, 0x00, 0x00];
+        pat.extend_from_slice(&PROGRAM_NUMBER.to_be_bytes());
+        pat.extend_from_slice(&(0xE000 | PMT_PID).to_be_bytes());
+        finish_section(&mut pat);
+        write_section(out, 0x0000, &mut self.cc_pat, &pat);
+
+        // PMT: PCR on the video PID, video and KLV streams.
+        let mut pmt = vec![0x02, 0xB0, 0];
+        pmt.extend_from_slice(&PROGRAM_NUMBER.to_be_bytes());
+        pmt.extend_from_slice(&[0xC1, 0x00, 0x00]);
+        pmt.extend_from_slice(&(0xE000 | VIDEO_PID).to_be_bytes());
+        pmt.extend_from_slice(&0xF000u16.to_be_bytes()); // program_info_length 0
+        pmt.push(STREAM_TYPE_H264);
+        pmt.extend_from_slice(&(0xE000 | VIDEO_PID).to_be_bytes());
+        pmt.extend_from_slice(&0xF000u16.to_be_bytes());
+        pmt.push(STREAM_TYPE_METADATA);
+        pmt.extend_from_slice(&(0xE000 | KLV_PID).to_be_bytes());
+        let es_info_len = (METADATA_DESCRIPTOR.len() + METADATA_STD_DESCRIPTOR.len()) as u16;
+        pmt.extend_from_slice(&(0xF000 | es_info_len).to_be_bytes());
+        pmt.extend_from_slice(&METADATA_DESCRIPTOR);
+        pmt.extend_from_slice(&METADATA_STD_DESCRIPTOR);
+        finish_section(&mut pmt);
+        write_section(out, PMT_PID, &mut self.cc_pmt, &pmt);
+    }
+}
 
 /// Fills in section_length and appends the CRC32. `section` starts at table_id.
 fn finish_section(section: &mut Vec<u8>) {
@@ -188,6 +272,12 @@ pub(crate) fn crc32_mpeg2(data: &[u8]) -> u32 {
     crc
 }
 
+/// Splits a TS byte stream into datagrams of at most
+/// `TS_PACKETS_PER_DATAGRAM` packets.
+pub(crate) fn datagrams(ts: &[u8]) -> impl Iterator<Item = &[u8]> {
+    ts.chunks(TS_PACKET_SIZE * TS_PACKETS_PER_DATAGRAM)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +309,95 @@ mod tests {
             | u64::from(p[4]) >> 7;
         let ext = (u64::from(p[4] & 1) << 8) | u64::from(p[5]);
         assert_eq!(base * 300 + ext, 27_000_000 * 5 + 123);
+    }
+
+    fn packets(ts: &[u8]) -> Vec<&[u8]> {
+        assert_eq!(ts.len() % TS_PACKET_SIZE, 0);
+        ts.chunks(TS_PACKET_SIZE).collect()
+    }
+
+    fn pid(p: &[u8]) -> u16 {
+        (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])
+    }
+
+    fn payload(p: &[u8]) -> &[u8] {
+        match (p[3] >> 4) & 0x3 {
+            0b01 => &p[4..],
+            0b11 => &p[5 + p[4] as usize..],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn frame_layout_psi_pes_and_cell() {
+        let au: Vec<u8> = [0, 0, 0, 1, 9, 0xF0]
+            .into_iter()
+            .chain((0..1000).map(|i| (i % 251) as u8))
+            .collect();
+        let klv = super::super::st0601::encode(&Default::default());
+        let mut m = TsMuxer::new();
+        let mut out = Vec::new();
+        for (n, size) in [(0u64, au.len()), (1, 183), (2, 184), (3, 182)] {
+            m.mux(
+                &TsFrame {
+                    access_unit: &au[..size],
+                    keyframe: n == 0,
+                    pts_90k: 90_000 + n * 6000,
+                    pcr_27m: 27_000_000 + n * 1_800_000,
+                    klv: Some(&klv),
+                },
+                &mut out,
+            );
+        }
+        let pkts = packets(&out);
+        assert!(pkts.iter().all(|p| p[0] == 0x47));
+        assert_eq!(pid(pkts[0]), 0);
+        assert_eq!(pid(pkts[1]), PMT_PID);
+        // Section CRCs verify to zero remainder.
+        for p in &pkts[..2] {
+            let sec = &payload(p)[1..];
+            let len = (((sec[1] & 0x0F) as usize) << 8 | sec[2] as usize) + 3;
+            assert_eq!(crc32_mpeg2(&sec[..len]), 0);
+        }
+        // PMT advertises 0x15 with the KLVA metadata descriptor.
+        let pmt = payload(pkts[1]);
+        assert!(pmt.windows(METADATA_DESCRIPTOR.len()).any(|w| w == METADATA_DESCRIPTOR));
+        // Video PES reassembles to the access unit; KLV PES has PTS and cell.
+        let mut video = Vec::new();
+        let mut klv_pes = Vec::new();
+        for p in &pkts {
+            match pid(p) {
+                VIDEO_PID => {
+                    if p[1] & 0x40 != 0 {
+                        assert_eq!(p[3] & 0x20, 0x20, "PCR adaptation field");
+                        assert_eq!(p[5] & 0x10, 0x10);
+                    }
+                    video.extend_from_slice(payload(p));
+                }
+                KLV_PID => klv_pes.extend_from_slice(payload(p)),
+                _ => {}
+            }
+        }
+        assert_eq!(&video[..4], &[0, 0, 1, STREAM_ID_VIDEO]);
+        assert_eq!(&video[14..14 + au.len()], au.as_slice());
+        let first_klv_len = 6 + u16::from_be_bytes([klv_pes[4], klv_pes[5]]) as usize;
+        let first = &klv_pes[..first_klv_len];
+        assert_eq!(first[3], STREAM_ID_METADATA);
+        assert_eq!(&first[9..14], &video[9..14], "same PTS as the frame");
+        assert_eq!(&first[14..17], &[0x00, 0x00, 0xDF]);
+        assert_eq!(u16::from_be_bytes([first[17], first[18]]) as usize, klv.len());
+        assert_eq!(&first[19..], klv.as_slice());
+        // Continuity counters increase per PID.
+        let ccs: Vec<u8> = pkts.iter().filter(|p| pid(p) == VIDEO_PID).map(|p| p[3] & 0x0F).collect();
+        for w in ccs.windows(2) {
+            assert_eq!(w[1], (w[0] + 1) & 0x0F);
+        }
+    }
+
+    #[test]
+    fn datagrams_stay_under_1200_bytes() {
+        let ts = vec![0x47u8; TS_PACKET_SIZE * 20];
+        let sizes: Vec<usize> = datagrams(&ts).map(|d| d.len()).collect();
+        assert_eq!(sizes, [1128, 1128, 1128, 376]);
     }
 }
