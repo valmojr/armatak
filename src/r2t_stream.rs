@@ -2213,6 +2213,78 @@ fn room_for(slots: &[(String, Session)], key: &str) -> Option<String> {
     }
 }
 
+fn tick_cmd() -> String {
+    #[cfg(not(windows))]
+    {
+        "ERR_UNSUPPORTED_PLATFORM".into()
+    }
+    #[cfg(windows)]
+    {
+        match lock(&SESSIONS).iter_mut().find(|(k, _)| k.is_empty()) {
+            Some((_, session)) => session.tick_with(&engine::RealEngine),
+            None => "OK idle".into(),
+        }
+    }
+}
+
+
+/// Removes a mirror from every session it might follow.
+#[cfg(windows)]
+fn unfollow(slots: &[(String, Session)], mirror: &Arc<Shared>) {
+    for (_, s) in slots {
+        lock(&s.shared.mirrors).retain(|m| !Arc::ptr_eq(m, mirror));
+    }
+}
+
+/// Takes the session at `index` out of the table; stop it once the table is
+/// unlocked, so no wait holds `SESSIONS`.
+#[cfg(windows)]
+fn take_session(slots: &mut Vec<(String, Session)>, index: usize) -> Session {
+    let (_, session) = slots.remove(index);
+    if session.shared.mirror {
+        unfollow(slots, &session.shared);
+    }
+    session
+}
+
+/// `uas:r2t_stop`: stops every session. The reply is that of the default
+/// session if one ran, else of the last one stopped.
+fn stop_cmd() -> String {
+    #[cfg(not(windows))]
+    {
+        "OK not_running".into()
+    }
+    #[cfg(windows)]
+    {
+        let mut taken = Vec::new();
+        {
+            let mut slots = lock(&SESSIONS);
+            // Mirrors first, so no source feeds a stopped mirror.
+            slots.sort_by_key(|(_, s)| !s.shared.mirror);
+            while !slots.is_empty() {
+                let key = slots[0].0.clone();
+                taken.push((key, take_session(&mut slots, 0)));
+            }
+        }
+        let (keys, sessions): (Vec<String>, Vec<Session>) = taken.into_iter().unzip();
+        let replies = stop_all(sessions, &engine::RealEngine);
+        let default_reply = keys
+            .iter()
+            .zip(&replies)
+            .find(|(k, _)| k.is_empty())
+            .map(|(_, r)| r.clone());
+        default_reply
+            .or_else(|| replies.last().cloned())
+            .unwrap_or_else(|| "OK not_running".into())
+    }
+}
+
+fn status_cmd() -> String {
+    match lock(&LAST).as_ref() {
+        Some(sh) => sh.render(),
+        None => "OK state=idle".into(),
+    }
+}
 
 /// Kills ffmpeg without taking locks; for DLL detach.
 pub fn on_unload() {
@@ -2234,6 +2306,30 @@ pub fn r2t_start(name: String, fps: u32, url: String) -> String {
 pub fn r2t_publish(name: String, fps: u32, url: String, width: u32, height: u32) -> String {
     guarded(move || start_cmd_sized(name, fps, Mode::Publish, url, Some((width, height)), None))
 }
+
+/// `uas:r2t_diag [name, fps, mode]`: `lock`, `enum` or `copy`, no encoder.
+pub fn r2t_diag(name: String, fps: u32, mode: String) -> String {
+    guarded(move || match Mode::parse(&mode) {
+        Some(mode) => start_cmd(name, fps, mode, String::new()),
+        None => "ERR_INVALID_MODE lock|enum|copy".into(),
+    })
+}
+
+/// `uas:r2t_tick`: call every frame from the game thread.
+pub fn r2t_tick() -> String {
+    guarded(tick_cmd)
+}
+
+/// `uas:r2t_status`.
+pub fn r2t_status() -> String {
+    guarded(status_cmd)
+}
+
+/// `uas:r2t_stop`: stops every session.
+pub fn r2t_stop() -> String {
+    guarded(stop_cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2492,6 +2588,55 @@ mod tests {
 
     fn rtsps_default() -> Option<(String, u16)> {
         rtsp_target("rtsps://h/x")
+    }
+    #[test]
+    fn commands_validate_before_starting() {
+        assert_eq!(
+            r2t_start("bad name".into(), 15, "rtsp://h/x".into()),
+            "ERR_INVALID_NAME"
+        );
+        assert!(r2t_start("ok".into(), 0, "rtsp://h/x".into()).starts_with("ERR_INVALID_FPS"));
+        assert!(r2t_start("ok".into(), 15, "file://x".into()).starts_with("ERR_INVALID_URL"));
+        assert!(r2t_diag("ok".into(), 15, "bogus".into()).starts_with("ERR_INVALID_MODE"));
+        let idle = if cfg!(windows) { "OK idle" } else { "ERR_UNSUPPORTED_PLATFORM" };
+        assert_eq!(r2t_tick(), idle);
+        assert_eq!(r2t_stop(), "OK not_running");
+    }
+
+    /// Valid input reaches the platform: off Windows, or without the game's
+    /// R2T exports (tests), nothing starts.
+    #[test]
+    fn valid_commands_start_nothing_without_the_engine() {
+        let no_engine = if cfg!(windows) {
+            "ERR_R2T_API_UNAVAILABLE"
+        } else {
+            "ERR_UNSUPPORTED_PLATFORM"
+        };
+        assert_eq!(r2t_start("ok".into(), 15, "rtsp://h/x".into()), no_engine);
+        assert_eq!(r2t_publish("ok".into(), 15, "rtsp://h/x".into(), 640, 360), no_engine);
+        assert!(r2t_publish("ok".into(), 15, "rtsp://h/x".into(), 641, 360).starts_with("ERR_INVALID_SIZE"));
+        assert_eq!(r2t_diag("ok".into(), 15, "lock".into()), no_engine);
+        assert_eq!(r2t_status(), "OK state=idle");
+        on_unload();
+    }
+
+    #[test]
+    fn stopped_statuses_are_bounded() {
+        let session = |stopped: bool| {
+            let sh = Arc::new(Shared::new("k".into(), 15, Mode::Publish, String::new()));
+            sh.stop.store(stopped, Ordering::Relaxed);
+            sh
+        };
+        let mut last: Vec<(String, Arc<Shared>)> =
+            (0..20).map(|i| (format!("k{i}"), session(i != 3))).collect();
+        forget_oldest_stopped(&mut last, 16);
+        assert_eq!(last.len(), 16);
+        assert_eq!(last[0].0, "k3", "a running session stays");
+        assert_eq!(last[1].0, "k5");
+        assert_eq!(last[15].0, "k19");
+        let mut running: Vec<_> = (0..3).map(|i| (format!("r{i}"), session(false))).collect();
+        forget_oldest_stopped(&mut running, 1);
+        assert_eq!(running.len(), 3);
     }
 }
 

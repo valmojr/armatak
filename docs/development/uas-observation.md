@@ -103,6 +103,114 @@ In-game validation on 2.22.0.154258: `uas:r2t_read` read a scripted R2T at mean 
 
 A blocking read on the game thread is therefore unsuitable for video.
 
+### R2T continuous publishing
+
+`uas:r2t_start [name, fps, url]`, `uas:r2t_tick`, `uas:r2t_status` and `uas:r2t_stop` publish one R2T as H.264 over RTSP/TCP. `uas:r2t_diag [name, fps, mode]` starts a session without an encoder for diagnosis, with `mode` set to `lock` (take and release the graphics lock), `enum` (lock and enumerate) or `copy` (lock, enumerate, copy and map, then discard the frame). Nothing runs until a session is started. `fps` is 1 to 30. `url` must be `rtsp://` or `rtsps://`, printable ASCII, with a host. The name follows the same rule as `r2t_read`.
+
+#### Crash with capture on an extension thread
+
+The first in-game run of the earlier design crashed Arma 3 2.22.154258 about one second after `uas:r2t_start`, with `Internal error: Rendering command buffer to small` followed by `Application terminated intentionally` (exception `0xDEAD`). At the time the PiP was visible, the game was running at 92 fps and the UAV terminal was closed. `armatak.log` shows ffmpeg starting 0.7 s after the start command, so at least one frame had been captured and passed to the encoder.
+
+In that design a thread owned by the extension called `RVExtensionGLock`, `RVExtensionGGetR2TTexture` and the D3D immediate context 15 times per second. The main hypothesis is that these calls ran concurrently with the engine recording its rendering commands. That remains a hypothesis:
+
+- No debugger was available to read the crash dump.
+- The dump contains the names of the extension's capture, encoder and ffmpeg-log threads. That shows they existed, not where they were or which thread raised the error.
+- The five earlier single reads on the game thread did not crash, but they are too few to show that 15 reads per second on the game thread are safe.
+
+#### Capture only on the game thread
+
+Capture now happens only inside `uas:r2t_tick`, which script calls on the game thread from a per-frame handler, for example `addMissionEventHandler ["EachFrame", { "armatak" callExtension ["uas:r2t_tick", []] }]`. The extension rate-limits ticks to the session fps; extra calls return `OK skip` without touching the engine.
+
+- All engine and D3D access goes through a single gateway: `GLock`, enumeration, `CopySubresourceRegion`, the `DO_NOT_WAIT` map, and creating and releasing staging textures. It is used only from the thread that started the session.
+- A tick from any other thread is refused with `ERR_WRONG_THREAD` before any engine call and increments `foreign`.
+- `uas:r2t_stop`, which also runs on the game thread, releases the staging textures under the lock. If it runs on another thread, they are deliberately leaked rather than released without the lock. It first marks every session stopped and kills its ffmpeg, then waits at most 100 ms in total for the encoder threads; an encoder still blocked in a connect or probe ends by itself and never starts ffmpeg again.
+- No extension thread calls the engine.
+
+The cost moves onto the game thread and is reported as `tick_ms_avg` and `tick_ms_max`. This includes waiting for the lock and copying the mapped rows out of the staging texture. With the UAV terminal open, earlier blocking reads measured a `lock_ms` of 30 to 36 ms. Ticks in that situation are expected to be expensive; this has not been measured with the new design yet.
+
+**Capture step.** Each tick does the following under one `GLock`:
+
+1. Enumerate the name and keep the most recently rendered match.
+2. Try `Map(D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT)` on staging copies made on earlier ticks, oldest first. `DXGI_ERROR_WAS_STILL_DRAWING` increments `gpu_busy` and skips the map without waiting.
+3. If `lastSeenFrameID` is new, `CopySubresourceRegion` the surface into the free one of two staging textures, after a `ResolveSubresource` for MSAA surfaces. The same id, or `0xFFFFFFFF`, counts as `repeat` and is neither copied nor sent.
+
+Staging and resolve textures are created only when size, format or sample count change. Such a change increments `size_changes`. A missing texture increments `missing` and sets the state to `waiting_texture`. An unsupported format sets `state=error` with the reason in `last_error`. None of these end the session.
+
+**Ticks stopping.** If no tick arrives for 3 s (the handler was removed, the mission ended, or the single-player game is paused):
+- **Publish mode:** the status shows `state=paused_no_ticks`, and the encoder keeps re-sending the last frame (counted in `keepalive`) for up to 5 minutes, so viewers stay connected through a pause. After that the state is `stalled_no_ticks` and ffmpeg is stopped (`ffmpeg=stopped_no_ticks`).
+- **Other modes:** `stalled_no_ticks` at once.
+- **What still stops at once:** `uas:r2t_stop` (the mod calls it on disconnect, death and mission end) and process exit, through the kill-on-close job.
+- **Leaving the mission without `Ended`:** the last frame is held for those 5 minutes.
+- Video starts again when frames return.
+
+**Encoding.** Conversion happens on the encoder thread, outside the lock: RGBA or BGRA to BGRA, box-downscaled by an integer factor to fit 1280 px, with even edges, so a 2048x2048 R2T becomes 1024x1024. A one-frame mailbox links the tick and the encoder. A frame that replaces an unsent one counts as `dropped`, so a slow encoder never queues frames or blocks the game.
+
+The frames go to an external `ffmpeg` (from `PATH`, or `ARMATAK_FFMPEG`) as raw BGRA on stdin, with wall-clock timestamps. Encoding uses `libx264 -preset ultrafast -tune zerolatency`, yuv420p, no B-frames and a GOP of two seconds, and publishes over `-f rtsp -rtsp_transport tcp`. Nothing is linked into the DLL.
+
+**The ffmpeg process.**
+
+- It is started without a console window, with every argument passed separately and no shell.
+- A size change restarts it.
+- It runs in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so it dies with the game process. It is also killed on `uas:r2t_stop`, when ticks stall, and on `DLL_PROCESS_DETACH`.
+- Logs show the URL with any `user:password@` replaced by `***@`, and ffmpeg's stderr lines are redacted the same way.
+
+**Reaching the server.** Before starting ffmpeg, the encoder thread (never the game thread) opens and closes a TCP connection to the URL's host and port, with a 1 s timeout. If that fails, the state becomes `unreachable`, the error names `host:port` (never credentials), and ffmpeg is not started.
+
+Once ffmpeg runs, a dedicated writer thread is the only code that blocks on its stdin, so a stuck write never holds up the encoder or `uas:r2t_stop`. The encoder kills ffmpeg and retries when any of the following happens:
+
+- One write makes no progress for 3 s.
+- ffmpeg muxes no frame for 6 s while frames are being offered (from `-progress`, see below).
+- The pipe breaks.
+- ffmpeg exits.
+
+Retries wait 1 s at first and double up to 30 s. The wait resets once frames are delivered again.
+
+**Frozen texture.** When ticks keep arriving but no new frame does (the R2T stopped renewing), the encoder re-sends the last frame every 400 ms, about 2.5 fps. This stops the server from dropping the session on its read timeout. These re-sends are counted in `keepalive`.
+
+**Status.** `uas:r2t_status` returns:
+
+- `state`, `mode`, `fps_target` and `fps_real`. `fps_real` is the rate of frames ffmpeg actually muxed to the RTSP connection over the last 5 s, read from `-progress pipe:1` (its `frame=` count), including keepalive re-sends. In publish mode `state=running` requires a delivered frame within the last 2 s. Otherwise it shows `connecting`, `unreachable` or `backoff`.
+- `src`, `out` and `last_frame`.
+- Tick counters: `calls`, `skipped`, `ticks`, `last_tick_ms_ago`, `tick_ms_avg`/`tick_ms_max`, `read` and `foreign`.
+- Frame counters: `new`, `repeat`, `dropped`, `keepalive`, `gpu_busy`, `missing`, `sent` (written to ffmpeg), `delivered` (muxed by ffmpeg) and `size_changes`.
+- Lock timing: `lock_ms_avg`/`lock_ms_max` (wait plus hold) and `hold_ms_avg`.
+- `ffmpeg`, `link` (`idle`, `unreachable`, `connecting`, `delivering` or `backoff`), `ffmpeg_starts`, the redacted `url`, `ffmpeg_last` and `last_error` (the most recent error, kept after recovery).
+
+After a stop it keeps returning the final values.
+
+#### In-game results on 2.22.0.154258
+
+- **Diagnostic ladder.** Lock, enum, copy and publish all ran without a crash. `tick_ms_avg` was 0.4 to 1.2 ms. Running 15 captures per second on the game thread for more than 2 minutes without a crash supports the hypothesis that the earlier crash came from capturing on a separate thread. It does not prove it.
+- **No video, yet the status said `running`.** The ladder ran with the RTSP server no longer up. The status showed `running` throughout, with `sent=3`, `dropped=744`, `ffmpeg=running` and `last_error=none`, and `fps_real` read 96.87 from those 3 frames.
+  - With port 8554 closed, ffmpeg stays alive for over 25 s without exiting or printing an error, and the pipe write blocks after 3 frames.
+  - The server probe, the write and mux watchdogs and the delivery-based `fps_real` and `state` described above address this.
+- **With the server up.** Video went out at a steady 15 fps for almost 4 minutes (`sent=3898`).
+  - In the first 60 s ffmpeg dropped twice. The R2T stopped renewing frames and the server closed the session on its read timeout.
+  - The keepalive re-send described above addresses this.
+- **When the R2T keeps renewing.** It keeps updating with the displaying control at 2x2 pixels and with a 0.99 fade. It freezes with the control off-screen, with `ctrlShow false`, and with no control at all. A scripted R2T therefore needs a visible, if tiny, control showing it.
+
+**Verification without the game.**
+
+- Two tests on a D3D11 WARP device drive the capture state machine: readback of new frames, skipped repeats, the MSAA resolve, size changes and unsupported formats.
+- A test uses a WARP test engine that records the calling thread of every lock, enumeration and release. It runs `lock`, `enum` and `copy` sessions and checks the following:
+  - The rate limit holds.
+  - A tick from another thread is refused before any engine call.
+  - Nothing touches the engine while ticks are absent, and the status shows `stalled_no_ticks`.
+  - A missing texture is reported.
+  - Stop releases the staging textures under the lock on the ticking thread.
+- An ignored end-to-end test (`ARMATAK_E2E_RTSP_URL=rtsp://127.0.0.1:8554/e2e cargo test --release -- --ignored synthetic`) ticks a 2048x2048 WARP surface at about 200 Hz, rate-limited to 15 fps. The frames go through the mailbox, the encoder thread and ffmpeg to MediaMTX 1.22.1 and are read back with ffmpeg:
+  - Gray levels 100 and 200 read back at mean luma 100.00 and 200.00, at 15.0 fps.
+  - Of 2514 tick calls, 2272 were skipped by the rate limit.
+  - All 728 engine calls came from the ticking thread.
+  - After 2 s without ticks the state was `stalled_no_ticks` and ffmpeg had been stopped.
+- Another ignored test confirms that ffmpeg runs inside the extension's kill-on-close job.
+- Network tests, each on its own free port, never 8554:
+  - **Closed port:** `unreachable`, with ffmpeg never started.
+  - **TCP listener that accepts and never answers:** ffmpeg is restarted 5 times in 9 s, with `delivered=0`, `fps_real=0.00` and `state` never `running`; stop takes 39 ms.
+  - **Ignored test, MediaMTX started later on its own port:** delivery is picked up 1.1 s after the server comes up. A frame reads back at mean 100.0, with `fps_real` at 14.8. A 6 s freeze against a 3 s server read timeout is held by 13 keepalive re-sends without an ffmpeg restart. Killing the server is reported within 1.6 s.
+
+**Watched in ATAK over WiFi.** The scripted-camera R2T ran for 5 minutes into ATAK on a phone: 4216 frames delivered at 14.7 fps on average, one ffmpeg start, 54 keepalive re-sends and no drop while the texture was frozen. The game ran at 38 to 65 fps, with `tick_ms_avg` 1.1 ms and `tick_ms_max` 24 ms. That run used `r2t(name,1.0)` on a 512x512 texture and published 512x512: the picture looked about 4:3 on the phone while the in-game control looked 16:9 (see the aspect notes below).
+
 
 The Windows x64 release DLL and four HEMTT development PBOs built successfully. HEMTT handed off to Steam. The Arma 3 launcher opened, and no game mission was observed. The workspace-wide formatting and strict Clippy gates have outstanding baseline findings. Cargo LLVM coverage is pending on a host with the instrumentation tool installed.
 
