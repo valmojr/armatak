@@ -34,6 +34,205 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 576;
 const FPS: u64 = 15;
+/// PTS lead over the program clock, in 90 kHz ticks (100 ms).
+const PTS_DELAY_90K: u64 = 9_000;
+/// Offset added to both clocks so they never start at zero (1 s).
+const CLOCK_BASE_90K: u64 = 90_000;
+
+// ---------------------------------------------------------------------------
+// Orbit geometry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct Orbit {
+    pub target_lat_deg: f64,
+    pub target_lon_deg: f64,
+    /// Ground height at the target, metres MSL.
+    pub ground_msl_m: f64,
+    pub radius_m: f64,
+    /// Height above the target's ground.
+    pub height_agl_m: f64,
+    pub speed_mps: f64,
+    pub hfov_deg: f64,
+}
+
+impl Default for Orbit {
+    fn default() -> Self {
+        Self {
+            target_lat_deg: 39.9,
+            target_lon_deg: 25.1,
+            ground_msl_m: 100.0,
+            radius_m: 600.0,
+            height_agl_m: 300.0,
+            speed_mps: 30.0,
+            hfov_deg: 30.0,
+        }
+    }
+}
+
+type V3 = [f64; 3];
+type M3 = [[f64; 3]; 3];
+
+fn mul(a: &M3, b: &M3) -> M3 {
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in r.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    r
+}
+
+fn apply(m: &M3, v: V3) -> V3 {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn transpose(m: &M3) -> M3 {
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in m.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            r[j][i] = *v;
+        }
+    }
+    r
+}
+
+fn rz(a: f64) -> M3 {
+    let (s, c) = a.sin_cos();
+    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
+/// Rotation about y; a positive angle raises the x axis (NED, z down).
+fn ry(a: f64) -> M3 {
+    let (s, c) = a.sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+fn rx(a: f64) -> M3 {
+    let (s, c) = a.sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// Metres per degree of latitude and longitude on WGS84 at `lat_deg`.
+fn metres_per_degree(lat_deg: f64) -> (f64, f64) {
+    let p = lat_deg.to_radians();
+    let lat = 111_132.92 - 559.82 * (2.0 * p).cos() + 1.175 * (4.0 * p).cos()
+        - 0.0023 * (6.0 * p).cos();
+    let lon = 111_412.84 * p.cos() - 93.5 * (3.0 * p).cos() + 0.118 * (5.0 * p).cos();
+    (lat, lon)
+}
+
+/// The aircraft and camera state at one instant.
+#[derive(Clone, Debug)]
+pub(crate) struct Sample {
+    pub meta: UasMetadata,
+    /// Camera axes in NED: line of sight, image right, image down.
+    pub axes: [V3; 3],
+    /// Aircraft position relative to the target, NED metres.
+    pub position_ned: V3,
+}
+
+impl Orbit {
+    pub(crate) fn vfov_deg(&self) -> f64 {
+        let h = (self.hfov_deg / 2.0).to_radians();
+        2.0 * (h.tan() * HEIGHT as f64 / WIDTH as f64).atan().to_degrees()
+    }
+
+    fn to_latlon(&self, north: f64, east: f64) -> LatLon {
+        let (m_lat, m_lon) = metres_per_degree(self.target_lat_deg);
+        LatLon {
+            lat_deg: self.target_lat_deg + north / m_lat,
+            lon_deg: self.target_lon_deg + east / m_lon,
+        }
+    }
+
+    /// State `t` seconds into the orbit. The orbit is flown clockwise seen
+    /// from above (north towards east), so the target is on the right.
+    pub(crate) fn sample(&self, t: f64) -> Sample {
+        let theta = self.speed_mps / self.radius_m * t;
+        let d = [
+            self.radius_m * theta.cos(),
+            self.radius_m * theta.sin(),
+            -self.height_agl_m,
+        ];
+        let heading = (theta + std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::TAU);
+        let roll = (self.speed_mps.powi(2) / (9.80665 * self.radius_m)).atan();
+        let pitch = 0.0f64;
+        let r_p = mul(&mul(&rz(heading), &ry(pitch)), &rx(roll));
+
+        let los_ned = {
+            let v = [-d[0], -d[1], -d[2]];
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / n, v[1] / n, v[2] / n]
+        };
+        let los_body = apply(&transpose(&r_p), los_ned);
+        let rel_az = los_body[1].atan2(los_body[0]);
+        let rel_el = (-los_body[2]).atan2(los_body[0].hypot(los_body[1]));
+        let m0 = mul(&mul(&r_p, &rz(rel_az)), &ry(rel_el));
+        // Sensor roll that keeps the image's right axis horizontal and its
+        // down axis pointing down.
+        let mut rel_roll = (-m0[2][1]).atan2(m0[2][2]);
+        let m = mul(&m0, &rx(rel_roll));
+        if apply(&m, [0.0, 0.0, 1.0])[2] < 0.0 {
+            rel_roll += std::f64::consts::PI;
+        }
+        let m = mul(&m0, &rx(rel_roll));
+        let axes = [
+            apply(&m, [1.0, 0.0, 0.0]),
+            apply(&m, [0.0, 1.0, 0.0]),
+            apply(&m, [0.0, 0.0, 1.0]),
+        ];
+
+        let th = (self.hfov_deg / 2.0).to_radians().tan();
+        let tv = (self.vfov_deg() / 2.0).to_radians().tan();
+        // Upper left, upper right, lower right, lower left.
+        let signs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let corners = signs.map(|(sx, sy)| {
+            let dir: V3 =
+                std::array::from_fn(|i| axes[0][i] + sx * th * axes[1][i] + sy * tv * axes[2][i]);
+            let k = -d[2] / dir[2];
+            self.to_latlon(d[0] + k * dir[0], d[1] + k * dir[1])
+        });
+
+        let slant = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let meta = UasMetadata {
+            timestamp_us: 0,
+            mission_id: Some("KLV EXPERIMENT".into()),
+            platform_tail_number: None,
+            platform_heading_deg: Some(heading.to_degrees()),
+            platform_pitch_deg: Some(pitch.to_degrees()),
+            platform_roll_deg: Some(roll.to_degrees()),
+            platform_designation: Some("SIMULATED UAV".into()),
+            image_source_sensor: Some("EO".into()),
+            sensor_position: Some(self.to_latlon(d[0], d[1])),
+            sensor_alt_msl_m: Some(self.ground_msl_m + self.height_agl_m),
+            sensor_hfov_deg: Some(self.hfov_deg),
+            sensor_vfov_deg: Some(self.vfov_deg()),
+            sensor_rel_azimuth_deg: Some(rel_az.to_degrees().rem_euclid(360.0)),
+            sensor_rel_elevation_deg: Some(rel_el.to_degrees()),
+            sensor_rel_roll_deg: Some(rel_roll.to_degrees().rem_euclid(360.0)),
+            slant_range_m: Some(slant),
+            target_width_m: Some(2.0 * slant * th),
+            frame_center: Some(LatLon {
+                lat_deg: self.target_lat_deg,
+                lon_deg: self.target_lon_deg,
+            }),
+            frame_center_elevation_msl_m: Some(self.ground_msl_m),
+            corners: Some(corners),
+            platform_ground_speed_mps: Some(self.speed_mps),
+            platform_call_sign: Some("SIM1".into()),
+        };
+        Sample {
+            meta,
+            axes,
+            position_ned: d,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Synthetic picture
@@ -125,6 +324,62 @@ fn draw_frame(n: u64, utc_us: u64, heading_deg: f64) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn dot(a: V3, b: V3) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    #[test]
+    fn orbit_geometry_is_consistent() {
+        let orbit = Orbit::default();
+        for t in [0.0, 7.3, 31.0, 95.5] {
+            let s = orbit.sample(t);
+            let d = s.position_ned;
+            // The line of sight hits the target (the frame centre).
+            let k = -d[2] / s.axes[0][2];
+            assert!((d[0] + k * s.axes[0][0]).abs() < 1e-6);
+            assert!((d[1] + k * s.axes[0][1]).abs() < 1e-6);
+            // The image's right axis is level; its down axis points down.
+            assert!(s.axes[1][2].abs() < 1e-9);
+            assert!(s.axes[2][2] > 0.0);
+            assert!(dot(s.axes[0], s.axes[1]).abs() < 1e-9);
+            // The target is on the right: relative azimuth near 90 degrees.
+            let az = s.meta.sensor_rel_azimuth_deg.unwrap();
+            assert!((az - 90.0).abs() < 10.0, "rel az {az}");
+            assert!(s.meta.sensor_rel_elevation_deg.unwrap() < 0.0);
+            // Reconstructing the line of sight from the encoded angles and the
+            // attitude gives the same vector.
+            let m = &s.meta;
+            let r_p = mul(
+                &mul(&rz(m.platform_heading_deg.unwrap().to_radians()), &ry(0.0)),
+                &rx(m.platform_roll_deg.unwrap().to_radians()),
+            );
+            let cam = mul(
+                &mul(&mul(&r_p, &rz(az.to_radians())), &ry(m.sensor_rel_elevation_deg.unwrap().to_radians())),
+                &rx(m.sensor_rel_roll_deg.unwrap().to_radians()),
+            );
+            for (i, axis) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].iter().enumerate() {
+                let v = apply(&cam, *axis);
+                assert!(dot(v, s.axes[i]) > 1.0 - 1e-9);
+            }
+            // Corners: upper ones are farther than the lower ones, and the
+            // frame centre lies inside the quadrilateral's bounding box.
+            let c = m.corners.unwrap();
+            let fc = m.frame_center.unwrap();
+            let sp = m.sensor_position.unwrap();
+            let dist = |p: LatLon| (p.lat_deg - sp.lat_deg).hypot(p.lon_deg - sp.lon_deg);
+            assert!(dist(c[0]) > dist(c[3]) && dist(c[1]) > dist(c[2]));
+            let lats = c.map(|p| p.lat_deg);
+            let lons = c.map(|p| p.lon_deg);
+            assert!(lats.iter().cloned().fold(f64::MAX, f64::min) < fc.lat_deg);
+            assert!(lats.iter().cloned().fold(f64::MIN, f64::max) > fc.lat_deg);
+            assert!(lons.iter().cloned().fold(f64::MAX, f64::min) < fc.lon_deg);
+            assert!(lons.iter().cloned().fold(f64::MIN, f64::max) > fc.lon_deg);
+        }
+        let s = orbit.sample(0.0);
+        assert!((s.meta.slant_range_m.unwrap() - 600f64.hypot(300.0)).abs() < 1e-6);
+        assert!((orbit.vfov_deg() - 17.14).abs() < 0.01);
+    }
 
     #[test]
     fn clock_text_format() {
