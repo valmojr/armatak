@@ -51,9 +51,19 @@ if (isNil {_uav getVariable "armatak_uas_home_atl"}) then {
 private _uuid = [_uav] call armatak_fnc_extract_uuid;
 private _callsign = [_uav] call armatak_fnc_extract_marker_callsign;
 private _videoUri = [_uav] call FUNC(resolveVideoUri);
+// Grid north of the map against true north (the map converters are linear,
+// so one angle per map): add it to every angle measured from grid north.
+if (isNil QGVAR(gridNorth) || {(GVAR(gridNorth) select 0) isNotEqualTo worldName}) then {
+	private _a = [0, 0, 0] call EFUNC(client,convertClientLocation);
+	private _b = [0, 1000, 0] call EFUNC(client,convertClientLocation);
+	private _dLat = (_b select 0) - (_a select 0);
+	private _dLon = ((_b select 1) - (_a select 1)) * cos (_a select 0);
+	GVAR(gridNorth) = [worldName, if (_dLat == 0 && {_dLon == 0}) then {0} else {_dLon atan2 _dLat}];
+};
+private _gridNorth = GVAR(gridNorth) select 1;
 private _dir = vectorDir _uav;
 private _up = vectorUp _uav;
-private _yaw = getDir _uav;
+private _yaw = ((getDir _uav) + _gridNorth + 360) mod 360;
 // ZYX angles from the body axes: pitch in -90..90 from the nose, roll in
 // -180..180 (right wing down positive), also when inverted.
 private _pitch = asin (((_dir select 2) max -1) min 1);
@@ -84,7 +94,7 @@ private _controlledTurretPath = _uavControl param [1, []];
 private _hasTurretCamera = ((_controlledTurretPath isEqualType []) && {_controlledTurretPath isNotEqualTo []}) || {(allTurrets _uav) isNotEqualTo []};
 
 if (_cameraData isEqualType [] && {(count _cameraData) >= 6}) then {
-	_gimbalYaw = _cameraData param [0, _yaw];
+	_gimbalYaw = ((_cameraData param [0, getDir _uav]) + _gridNorth + 360) mod 360;
 	_gimbalPitch = _cameraData param [1, _pitch];
 	_hfov = _cameraData param [2, _hfov];
 	_vfov = _uav getVariable ["armatak_uas_vfov", (_hfov * 0.5625)];
@@ -106,7 +116,7 @@ private _systemPayload = [
 	_pos select 2,
 	_pos select 3,
 	_relAlt,
-	_pos select 5,
+	_yaw,
 	_pos select 6,
 	_roll,
 	_pitch,
