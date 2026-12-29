@@ -184,6 +184,7 @@ pub(crate) fn system_packets(
         pitch_deg: payload.pitch_deg,
         yaw_deg: payload.yaw_deg,
         flying: payload.flying,
+        velocity_ned: payload.velocity_ned,
     };
 
     let mut packets = vec![

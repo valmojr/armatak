@@ -602,10 +602,11 @@ In game the feed always showed the turret, even from the driver seat: nothing ch
 
 ### Script and extension interface
 
-- **`uas:send_uas_system`.** It accepts three values after the 26 old fields:
+- **`uas:send_uas_system`.** It accepts four values after the 26 old fields:
   - `[width, height, fps]`;
   - a driver block, `[uri, pitch, yaw, roll, hfov, vfov, hasCentre, lat, lon, altMsl]`;
-  - a turret block in the same form, or `[]` when there is no turret.
+  - a turret block in the same form, or `[]` when there is no turret;
+  - optionally the ground velocity `[north, east, down]` in m/s.
 
   A script that sends only the 26 fields keeps the old behaviour: one shared URI, the body attitude for component 100 and the gimbal values for component 101.
 - **Sessions by key.**

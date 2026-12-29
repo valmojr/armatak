@@ -15,6 +15,9 @@ pub struct UasTelemetryPayload {
     pub pitch_deg: f32,
     pub yaw_deg: f32,
     pub flying: bool,
+    /// Ground velocity north, east, down, m/s; `None`: only the scalar
+    /// `groundspeed_mps` along `heading_deg` is known.
+    pub velocity_ned: Option<[f32; 3]>,
 }
 
 #[allow(dead_code)]
@@ -51,6 +54,9 @@ pub struct UasSystemPayload {
     pub driver_view: Option<CameraViewBlock>,
     /// What the turret camera shows; `None` without a turret.
     pub turret_view: Option<CameraViewBlock>,
+    /// Ground velocity north (true), east, down, m/s, when the script
+    /// sends it.
+    pub velocity_ned: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,6 +92,15 @@ fn parse_format(value: &Value) -> Option<VideoFormat> {
         height: h.round() as u16,
         fps: fps as f32,
     })
+}
+
+/// `[north, east, down]` in m/s, finite and below 1000 m/s each.
+fn parse_velocity(value: &Value) -> Option<[f32; 3]> {
+    let (n, e, d) = <(f64, f64, f64)>::from_arma(value.to_string()).ok()?;
+    [n, e, d]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() < 1000.0)
+        .then_some([n as f32, e as f32, d as f32])
 }
 
 /// `[uri, pitch, yaw, roll, hfov, vfov, hasCentre, lat, lon, alt]`, or `[]`.
@@ -158,16 +173,19 @@ impl FromArma for UasTelemetryPayload {
             pitch_deg,
             yaw_deg,
             flying: flying != 0,
+            velocity_ned: None,
         })
     }
 }
 
 impl FromArma for UasSystemPayload {
     /// The 26 base fields, optionally followed by `[width, height, fps]`, the
-    /// driver view and the turret view (`[]` without a turret).
+    /// driver view and the turret view (`[]` without a turret), and then
+    /// optionally the velocity `[north, east, down]`.
     fn from_arma(data: String) -> Result<Self, FromArmaError> {
         let values: Vec<Value> = FromArma::from_arma(data)?;
-        let (base, extra) = if values.len() == SYSTEM_FIELDS + 3 {
+        let extras = values.len().saturating_sub(SYSTEM_FIELDS);
+        let (base, extra) = if extras == 3 || extras == 4 {
             let (base, extra) = values.split_at(SYSTEM_FIELDS);
             (base.to_vec(), Some(extra.to_vec()))
         } else {
@@ -260,6 +278,10 @@ impl FromArma for UasSystemPayload {
             video_format: extra.as_ref().and_then(|e| parse_format(&e[0])),
             driver_view: extra.as_ref().and_then(|e| parse_view(&e[1])),
             turret_view: extra.as_ref().and_then(|e| parse_view(&e[2])),
+            velocity_ned: extra
+                .as_ref()
+                .and_then(|e| e.get(3))
+                .and_then(parse_velocity),
         })
     }
 }
