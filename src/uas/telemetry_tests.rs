@@ -414,3 +414,132 @@ fn klv_items(packet: &[u8]) -> Vec<(u8, Vec<u8>)> {
     items
 }
 
+/// The MAVLink side. The camera sits at the GLOBAL_POSITION_INT position,
+/// relative_alt above flat ground, oriented by the CAMERA_FOV_STATUS
+/// quaternion: NED earth frame, the camera looking along its x axis, y to
+/// the right of the picture, z down the picture. A corner ray is
+/// x + tan(hfov/2) y + tan(vfov/2) z with the signs of that corner.
+fn pinhole_corners(gpi: &Frame, fov: &Frame) -> Option<[(f64, f64); 4]> {
+    let lat = gpi.i32(4) as f64 / 1e7;
+    let lon = gpi.i32(8) as f64 / 1e7;
+    let height = gpi.i32(16) as f64 / 1000.0;
+    let q: Vec<f64> = (0..4).map(|i| fov.f32(28 + 4 * i) as f64).collect();
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    // Rotation from the camera frame to NED.
+    let rot = [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ];
+    let th = (fov.f32(44) as f64 / 2.0).to_radians().tan();
+    let tv = (fov.f32(48) as f64 / 2.0).to_radians().tan();
+    let mut out = [(0.0, 0.0); 4];
+    // Upper left, upper right, lower right, lower left: up is -z.
+    for (i, (sx, sy)) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
+        .iter()
+        .enumerate()
+    {
+        let cam = [1.0, sx * th, -sy * tv];
+        let ned: Vec<f64> = rot.iter().map(|row| dot(*row, cam)).collect();
+        if ned[2] <= 1e-9 {
+            return None;
+        }
+        let t = height / ned[2];
+        out[i] = (lat + t * ned[0] / M_LAT, lon + t * ned[1] / m_lon(LAT0));
+    }
+    Some(out)
+}
+
+/// What fnc_cameraMavlink reports for a world view: pitch from the axis,
+/// yaw from north (from the picture top at the nadir), roll of the top
+/// against the level picture.
+fn mavlink_view(dir: V3, up: V3) -> (f64, f64, f64) {
+    let pitch = dir[2].clamp(-1.0, 1.0).asin().to_degrees();
+    let level_right = cross(dir, [0.0, 0.0, 1.0]);
+    if dot(level_right, level_right).sqrt() <= 0.01 {
+        let yaw = up[0].atan2(up[1]).to_degrees().rem_euclid(360.0);
+        return (pitch, yaw, 0.0);
+    }
+    let yaw = dir[0].atan2(dir[1]).to_degrees().rem_euclid(360.0);
+    let level_right = unit(level_right);
+    let level_up = cross(level_right, dir);
+    (
+        pitch,
+        yaw,
+        dot(up, level_right).atan2(dot(up, level_up)).to_degrees(),
+    )
+}
+
+#[test]
+fn pinhole_footprint_from_mavlink_matches_the_klv_corners() {
+    // A UAV 239 m above flat ground at 965 m MSL.
+    let sensor: V3 = [5000.0, 6000.0, 1204.0];
+    let ground = 965.0;
+    let at = map().apply(sensor[0], sensor[1]);
+    // (pitch, yaw, roll, vfov) of the turret view.
+    let cases = [
+        (-90.0, 45.0, 0.0, 73.7),
+        (-89.0, 45.0, 0.0, 28.1),
+        (-60.0, 45.0, 0.0, 73.7),
+        (-30.0, 45.0, 0.0, 28.1),
+        (-45.0, 200.0, 10.0, 40.0),
+        (-50.0, 300.0, -25.0, 60.0),
+        // The top of the picture is sky: neither side has corners.
+        (-30.0, 45.0, 0.0, 73.7),
+    ];
+    for (n, (pitch, yaw, roll, vfov)) in cases.iter().enumerate() {
+        let tv = (vfov / 2.0f64).to_radians().tan();
+        let (dir, up) = world_view(*pitch, *yaw, *roll);
+        let klv = klv_corners(sensor, dir, up, tv, ground);
+
+        let (p, y, r) = mavlink_view(dir, up);
+        let hfov = 2.0 * (tv * ASPECT).atan().to_degrees();
+        let block = format!(r#"["rtsp://h/t",{p:.6},{y:.6},{r:.6},{hfov:.6},{vfov},0,0,0,0]"#);
+        let fields = format!(
+            "{},[1024,576,15],[\"rtsp://h/d\",-5,45,0,73.7,45,0,0,0,0],{block}",
+            base(
+                at.lat_deg,
+                at.lon_deg,
+                sensor[2],
+                sensor[2] - ground,
+                45.0,
+                0.0,
+                [0.0, 0.0, 45.0]
+            )
+        );
+        let frames = broadcast(239, &fields);
+        let pinhole = pinhole_corners(one(&frames, 33, 1), one(&frames, 271, 101));
+
+        match (klv, pinhole) {
+            (Some(k), Some(m)) => {
+                let worst = k
+                    .iter()
+                    .zip(m.iter())
+                    .map(|(a, b)| ((a.0 - b.0) * M_LAT).hypot((a.1 - b.1) * m_lon(LAT0)))
+                    .fold(0.0, f64::max);
+                let reach = k
+                    .iter()
+                    .map(|c| ((c.0 - at.lat_deg) * M_LAT).hypot((c.1 - at.lon_deg) * m_lon(LAT0)))
+                    .fold(0.0, f64::max);
+                println!(
+                    "case {n}: corners up to {reach:.0} m away, worst difference {worst:.3} m"
+                );
+                assert!(worst < 0.05 + reach * 1e-5, "case {n}: {worst} m");
+            }
+            (None, None) => println!("case {n}: no corners on either side"),
+            (k, m) => panic!("case {n}: KLV {k:?}, MAVLink {m:?}"),
+        }
+    }
+}
