@@ -246,7 +246,7 @@ impl UasVideoCoTPayload {
         xml.push_str("<detail>");
         xml.push_str("<__video>");
         xml.push_str(&format!(
-            "<ConnectionEntry protocol=\"rtsp\" path=\"{path}\" address=\"{address}\" port=\"{port}\" uid=\"{uid}\" alias=\"{callsign}\" roverPort=\"-1\" rtspReliable=\"0\" ignoreEmbeddedKLV=\"False\" networkTimeout=\"0\" bufferTime=\"-1\"/>",
+            "<ConnectionEntry protocol=\"rtsp\" path=\"{path}\" address=\"{address}\" port=\"{port}\" uid=\"{uid}\" alias=\"{callsign}\" roverPort=\"-1\" rtspReliable=\"1\" ignoreEmbeddedKLV=\"False\" networkTimeout=\"0\" bufferTime=\"-1\"/>",
             path = path,
             address = address,
             port = port,
@@ -424,6 +424,31 @@ mod tests {
         assert!(xml.contains("address=\"video.example.test\""));
         assert!(xml.contains("port=\"8554\""));
         assert!(xml.contains("alias=\"Falcon&lt;&amp;\""));
+    }
+
+    #[test]
+    fn video_connection_entries_request_rtsp_over_tcp() {
+        // adb reverse and most tunnels forward TCP only, so ATAK must not negotiate RTP over UDP.
+        let video = UasVideoCoTPayload {
+            uid: "uas1-video".to_string(),
+            callsign: "UAS1".to_string(),
+            video_url: "rtsp://127.0.0.1:8554/uas1".to_string(),
+        }
+        .to_xml();
+        let platform = UasPlatformCoTPayload::from_arma(
+            r#"["uas1","a-f-A-M-H-Q","UAS1",1,2,3,4,5,6,7,8,9,10,11,12,13,14,"MQ9|armatak_video_url=rtsp://127.0.0.1:8554/uas1",1,"operator"]"#
+                .to_string(),
+        )
+        .expect("UAS platform payload should parse")
+        .to_xml();
+
+        for xml in [video, platform] {
+            assert_eq!(xml.matches("<ConnectionEntry ").count(), 1);
+            assert!(xml.contains("rtspReliable=\"1\""));
+            assert!(!xml.contains("rtspReliable=\"0\""));
+            assert!(xml.contains("address=\"127.0.0.1\" port=\"8554\""));
+            assert!(xml.contains("path=\"/uas1\""));
+        }
     }
 
     #[test]

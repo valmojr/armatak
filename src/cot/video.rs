@@ -41,7 +41,7 @@ pub fn video_detail_xml(video_url: &str, uid: &str, callsign: &str) -> String {
     };
 
     format!(
-        "<__video><ConnectionEntry protocol=\"{}\" path=\"{}\" address=\"{}\" port=\"{}\" uid=\"{}\" alias=\"{}\" roverPort=\"-1\" rtspReliable=\"0\" ignoreEmbeddedKLV=\"False\" networkTimeout=\"0\" bufferTime=\"-1\"/></__video>",
+        "<__video><ConnectionEntry protocol=\"{}\" path=\"{}\" address=\"{}\" port=\"{}\" uid=\"{}\" alias=\"{}\" roverPort=\"-1\" rtspReliable=\"1\" ignoreEmbeddedKLV=\"False\" networkTimeout=\"0\" bufferTime=\"-1\"/></__video>",
         escape_xml_attribute(&protocol),
         escape_xml_attribute(&path),
         escape_xml_attribute(&address),
@@ -125,5 +125,14 @@ mod tests {
         assert!(xml.contains("path=\"/live?a=1&amp;b=2\""));
         assert!(xml.contains("uid=\"uas&lt;&amp;&quot;&apos;\""));
         assert!(xml.contains("alias=\"Falcon&lt;&amp;&quot;&apos;\""));
+    }
+
+    #[test]
+    fn connection_entry_requests_rtsp_over_tcp() {
+        let xml = video_detail_xml("rtsp://127.0.0.1:8554/uas1", "uas1", "UAS1");
+
+        assert!(xml.starts_with("<__video><ConnectionEntry "));
+        assert!(xml.contains("rtspReliable=\"1\""));
+        assert!(!xml.contains("rtspReliable=\"0\""));
     }
 }
