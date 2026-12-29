@@ -182,6 +182,80 @@ fn ffmpeg_args(width: u32, height: u32, fps: u32, url: &str) -> Vec<String> {
     args
 }
 
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    /// Job handle, created once and never closed: the system closes it when
+    /// the game exits, which kills every process in it.
+    static JOB: OnceLock<usize> = OnceLock::new();
+
+    fn create() -> usize {
+        unsafe {
+            let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+                return 0;
+            };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set.is_err() {
+                return 0;
+            }
+            job.0 as usize
+        }
+    }
+
+    pub fn assign(child: &Child) -> Result<(), String> {
+        let job = *JOB.get_or_init(create);
+        if job == 0 {
+            return Err("job object unavailable".into());
+        }
+        unsafe {
+            AssignProcessToJobObject(
+                HANDLE(job as *mut core::ffi::c_void),
+                HANDLE(child.as_raw_handle()),
+            )
+        }
+        .map_err(|e| format!("job assign failed: {e}"))
+    }
+
+    #[cfg(test)]
+    pub fn handle() -> HANDLE {
+        HANDLE(JOB.get().copied().unwrap_or(0) as *mut core::ffi::c_void)
+    }
+
+    /// Kills every process in the job. Lock-free, safe in DllMain.
+    pub fn terminate_all() {
+        if let Some(&job) = JOB.get() {
+            if job != 0 {
+                unsafe {
+                    let _ = TerminateJobObject(HANDLE(job as *mut core::ffi::c_void), 1);
+                }
+            }
+        }
+    }
+}
+
+/// Kills ffmpeg without taking locks; for DLL detach.
+pub fn on_unload() {
+    #[cfg(windows)]
+    job::terminate_all();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

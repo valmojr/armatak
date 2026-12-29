@@ -121,3 +121,18 @@ pub fn init() -> Extension {
         )
         .finish()
 }
+
+/// Kills a running R2T ffmpeg publisher when the DLL is unloaded.
+#[cfg(windows)]
+#[no_mangle]
+extern "system" fn DllMain(
+    _module: *mut std::ffi::c_void,
+    reason: u32,
+    _reserved: *mut std::ffi::c_void,
+) -> i32 {
+    const DLL_PROCESS_DETACH: u32 = 0;
+    if reason == DLL_PROCESS_DETACH {
+        r2t_stream::on_unload();
+    }
+    1
+}
