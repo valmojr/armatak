@@ -393,6 +393,15 @@ pub(crate) fn component_heartbeat_packet(
     build_v2_packet(system_id, component_id, 0, &msg, 50)
 }
 
+/// Published picture: size and frame rate; zeros when unknown (a camera the
+/// mod does not publish).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StreamFormat {
+    pub width: u16,
+    pub height: u16,
+    pub fps: f32,
+}
+
 pub(crate) fn camera_information_packet_for_component(
     system_id: u8,
     component_id: u8,

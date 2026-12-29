@@ -1,4 +1,5 @@
 mod callbacks;
+mod cameras;
 mod constants;
 mod crc;
 mod endpoint;
