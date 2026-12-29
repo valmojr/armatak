@@ -861,6 +861,230 @@ fn probe_tcp(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
     Err(last)
 }
 
+/// State shared between the encoder and one ffmpeg instance's writer thread.
+#[derive(Default)]
+struct PipeState {
+    /// Set while a write is in progress.
+    busy_since: Mutex<Option<Instant>>,
+    failed: Mutex<Option<String>>,
+}
+
+/// Counts `n` frames delivered by ffmpeg instance `generation`, for the
+/// status and the watchdog. False once a newer instance took over.
+fn note_delivered(sh: &Shared, generation: u64, n: u64) -> bool {
+    let now = Instant::now();
+    let mut s = lock(&sh.status);
+    if s.ffmpeg_starts != generation {
+        return false;
+    }
+    let total = s.delivered_base + n;
+    if total > s.delivered {
+        s.delivered = total;
+        s.last_delivery = Some(now);
+    }
+    let delivered = s.delivered;
+    s.delivery_samples.push_back((now, delivered));
+    while s
+        .delivery_samples
+        .front()
+        .is_some_and(|(t, _)| now.duration_since(*t) > FPS_WINDOW)
+    {
+        s.delivery_samples.pop_front();
+    }
+    true
+}
+
+/// A frame for ffmpeg's stdin and the metadata it carries.
+type Outgoing = (Vec<u8>, Option<Arc<FrameMeta>>);
+
+/// One running ffmpeg: the writer thread's channel and its health data.
+struct Link {
+    tx: mpsc::SyncSender<Outgoing>,
+    size: (u32, u32),
+    started: Instant,
+    last_handoff: Instant,
+    pipe: Arc<PipeState>,
+}
+
+/// Starts ffmpeg. With `srt`, ffmpeg only encodes and the KLV pump muxes
+/// and sends over that connection; without, ffmpeg publishes over RTSP.
+fn spawn_ffmpeg(
+    sh: &Arc<Shared>,
+    width: u32,
+    height: u32,
+    srt: Option<crate::klv::srt::SrtCaller>,
+) -> Result<Link, String> {
+    if sh.stopping() {
+        return Err("stopping".into());
+    }
+    let args = match srt {
+        Some(_) => publish::ffmpeg_args(width, height, sh.fps),
+        None => ffmpeg_args(width, height, sh.fps, &sh.url),
+    };
+    let mut cmd = Command::new(ffmpeg_program());
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+    #[cfg(windows)]
+    if let Err(e) = job::assign(&child) {
+        lock(&sh.status).error(e);
+    }
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("ffmpeg pipes unavailable".into());
+    };
+    let generation = {
+        let mut s = lock(&sh.status);
+        s.ffmpeg_starts += 1;
+        s.delivered_base = s.delivered;
+        s.srt_rexmit_base = s.srt_rexmit;
+        s.ffmpeg_starts
+    };
+    if let Some(stderr) = child.stderr.take() {
+        let reader = Arc::clone(sh);
+        let _ = std::thread::Builder::new()
+            .name("armatak-r2t-ffmpeg-log".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    let line = redact_line(line.trim(), &reader.url, &reader.url_safe);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    log::warn!("uas:r2t ffmpeg: {line}");
+                    lock(&reader.status).ffmpeg_last = Some(line);
+                }
+            });
+    }
+    let pipe = Arc::new(PipeState::default());
+    let queue = srt.as_ref().map(|_| Arc::new(PendingQueue::default()));
+    let klv_path = queue.is_some();
+    match (srt, &queue) {
+        (Some(srt), Some(queue)) => {
+            // KLV pump: each access unit with its frame's KLV, over SRT.
+            let sh2 = Arc::clone(sh);
+            let queue = Arc::clone(queue);
+            let pipe2 = Arc::clone(&pipe);
+            let klv = sh.klv.clone();
+            let aspect = width as f64 / height.max(1) as f64;
+            let _ = std::thread::Builder::new()
+                .name("armatak-r2t-klv-pump".into())
+                .spawn(move || {
+                    let Some(klv) = klv else { return };
+                    let mut n = 0u64;
+                    let result = publish::pump(
+                        BufReader::new(stdout),
+                        srt,
+                        &queue,
+                        sh2.fps,
+                        aspect,
+                        &klv.map,
+                        &klv.labels,
+                        |d| {
+                            {
+                                let mut s = lock(&sh2.status);
+                                if s.ffmpeg_starts == generation {
+                                    s.klv_sent += d.klv as u64;
+                                    s.srt_rexmit = s.srt_rexmit_base + d.stats.retransmitted;
+                                }
+                            }
+                            if d.alive {
+                                n += 1;
+                                note_delivered(&sh2, generation, n);
+                            }
+                        },
+                    );
+                    if let Err(e) = result {
+                        *lock(&pipe2.failed) = Some(e);
+                    }
+                });
+        }
+        _ => {
+            // `-progress pipe:1`: `frame=N` counts packets ffmpeg has muxed,
+            // i.e. handed to the RTSP connection. That is the delivery measure.
+            let reader = Arc::clone(sh);
+            let _ = std::thread::Builder::new()
+                .name("armatak-r2t-ffmpeg-progress".into())
+                .spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        let Some(n) = line.trim().strip_prefix("frame=") else {
+                            continue;
+                        };
+                        let Ok(n) = n.trim().parse::<u64>() else {
+                            continue;
+                        };
+                        if !note_delivered(&reader, generation, n) {
+                            break;
+                        }
+                    }
+                });
+        }
+    }
+    // Writer thread: the only place that blocks on the pipe. A write stuck
+    // because the server side stopped reading never blocks the encoder or stop.
+    let (tx, rx) = mpsc::sync_channel::<Outgoing>(1);
+    {
+        let pipe = Arc::clone(&pipe);
+        let writer = Arc::clone(sh);
+        std::thread::Builder::new()
+            .name("armatak-r2t-ffmpeg-writer".into())
+            .spawn(move || {
+                for (buf, meta) in rx {
+                    if let Some(q) = &queue {
+                        q.push(meta);
+                    }
+                    *lock(&pipe.busy_since) = Some(Instant::now());
+                    let result = stdin.write_all(&buf);
+                    *lock(&pipe.busy_since) = None;
+                    match result {
+                        Ok(()) => lock(&writer.status).sent += 1,
+                        Err(e) => {
+                            *lock(&pipe.failed) = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("writer thread: {e}"))?;
+    }
+    *lock(&sh.child) = Some(child);
+    if sh.stopping() {
+        // stop() ran while ffmpeg was starting; do not leave it behind.
+        sh.kill_child();
+        return Err("stopping".into());
+    }
+    let mut s = lock(&sh.status);
+    s.ffmpeg = "running";
+    s.link = "connecting";
+    s.out = Some((width, height));
+    log::info!(
+        "uas:r2t ffmpeg started {width}x{height}@{} -> {} ({})",
+        sh.fps,
+        sh.url_safe,
+        if klv_path { "SRT with KLV" } else { "RTSP" }
+    );
+    let now = Instant::now();
+    Ok(Link {
+        tx,
+        size: (width, height),
+        started: now,
+        last_handoff: now,
+        pipe,
+    })
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
