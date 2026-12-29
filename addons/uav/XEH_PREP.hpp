@@ -9,6 +9,7 @@ PREP(selectObservationSource);
 PREP(stopObservation);
 PREP(lanAddress);
 PREP(videoUrlInfo);
+PREP(updateCameraStream);
 PREP(startCameraStream);
 PREP(stopCameraStream);
 PREP(cameraStreamFrame);

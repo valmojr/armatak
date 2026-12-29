@@ -1,5 +1,7 @@
 #include "..\script_component.hpp"
 
+call FUNC(updateCameraStream);
+
 private _broadcastingUav = player getVariable [QGVAR(broadcastingUav), objNull];
 
 if !(player getVariable [QEGVAR(client,eudConnected), false]) exitWith {
