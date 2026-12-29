@@ -9,3 +9,4 @@ PREP(selectObservationSource);
 PREP(stopObservation);
 PREP(lanAddress);
 PREP(videoUrlInfo);
+PREP(cameraSources);
