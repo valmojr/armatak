@@ -48,6 +48,7 @@ pub fn init() -> Extension {
             "uas",
             Group::new()
                 .command("start_endpoint", uas::start_endpoint)
+                .command("lan_ip", utils::address::lan_ip)
                 .command("r2t_list", r2t::r2t_list)
                 .command("r2t_read", r2t::r2t_read)
                 .command("r2t_start", r2t_stream::r2t_start)
