@@ -106,6 +106,82 @@ fn redact_line(line: &str, url: &str, url_safe: &str) -> String {
     line
 }
 
+// ------------------------------------------------------------------- ffmpeg
+
+fn ffmpeg_program() -> String {
+    std::env::var("ARMATAK_FFMPEG")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "ffmpeg".into())
+}
+
+/// Arguments for raw BGRA on stdin to low-latency H.264 over RTSP/TCP.
+/// Each value is its own argument; no shell is involved.
+fn ffmpeg_args(width: u32, height: u32, fps: u32, url: &str) -> Vec<String> {
+    let gop = (fps * 2).max(2).to_string();
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-nostdin",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "0.5",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-video_size",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(format!("{width}x{height}"));
+    args.extend(
+        ["-framerate".to_string(), fps.to_string()]
+            .into_iter()
+            .chain(
+                [
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-bf",
+                    "0",
+                    "-g",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            ),
+    );
+    args.push(gop);
+    args.extend(
+        [
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rtsp",
+            "-rtsp_transport",
+            "tcp",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args.push(url.to_string());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +209,16 @@ mod tests {
         assert_eq!(redact_url("rtsp://host/x"), "rtsp://host/x");
         let line = redact_line(&format!("[rtsp] {url}: 401 user:s3cret"), url, &safe);
         assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    #[test]
+    fn ffmpeg_gets_separate_arguments() {
+        let url = "rtsp://u:p@h:8554/a";
+        let args = ffmpeg_args(1024, 512, 15, url);
+        assert_eq!(args.last().map(String::as_str), Some(url));
+        assert!(args.windows(2).any(|w| w == ["-video_size", "1024x512"]));
+        assert!(args.windows(2).any(|w| w == ["-rtsp_transport", "tcp"]));
+        assert!(args.windows(2).any(|w| w == ["-g", "30"]));
+        assert!(args.iter().all(|a| !a.contains(' ')));
     }
 }
