@@ -19,7 +19,12 @@
 // UAV camera published over RTSP from our own render-to-texture camera.
 // The texture is square (power of two) and rendered with a 16:9 projection;
 // the extension resamples it to R2T_OUT_W x R2T_OUT_H with square pixels.
+// Session of the UAV's own video URL: the seat path that follows the
+// player's seat, or the only camera of a UAV without a turret.
+#define R2T_MIRROR_KEY "base"
 #define R2T_OUT_W 1024
 #define R2T_OUT_H 576
 #define R2T_EDGE 1024
 #define R2T_DEFAULT_FOV 0.75
+// Longest ray, in metres, for the frame centre and corners on the terrain.
+#define R2T_GROUND_RAY 20000
