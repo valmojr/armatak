@@ -47,6 +47,53 @@ fn one(frames: &[Frame], id: u32, component: u8) -> &Frame {
 const NO_CAMERAS: &str = r#",[0,0,0],["",-90,0,0,60,34,0,0,0,0],[]"#;
 
 
+/// vx north, vy east, vz down (GLOBAL_POSITION_INT), course and speed
+/// (GPS_RAW_INT), climb up (VFR_HUD), from the measured velocity.
+#[test]
+fn velocity_axes_follow_the_spec() {
+    // Heading 30, but moving east at 10 m/s and climbing at 2 m/s.
+    let frames = broadcast(
+        233,
+        &format!(
+            "{}{},[0,10,-2]",
+            base(39.9, 25.24, 1204.0, 239.0, 30.0, 10.0, [0.0, 0.0, 30.0]),
+            NO_CAMERAS
+        ),
+    );
+    let gpi = one(&frames, 33, 1);
+    assert_eq!((gpi.i16(20), gpi.i16(22), gpi.i16(24)), (0, 1000, -200));
+    assert_eq!(gpi.u16(26), 3000, "hdg, cdeg");
+    let gps = one(&frames, 24, 1);
+    assert_eq!(gps.u16(24), 1000, "vel, cm/s");
+    assert_eq!(gps.u16(26), 9000, "cog: direction of movement, not heading");
+    assert_eq!(gps.u8(28), 3, "3D fix");
+    let hud = one(&frames, 74, 1);
+    assert_eq!((hud.f32(4), hud.f32(12), hud.i16(16)), (10.0, 2.0, 30));
+
+    // An older script: only the scalar speed, along the heading. Heading
+    // 90 means east, so vy and not vx (they used to be swapped).
+    let frames = broadcast(
+        234,
+        &format!(
+            "{}{}",
+            base(39.9, 25.24, 1204.0, 239.0, 90.0, 10.0, [0.0, 0.0, 90.0]),
+            NO_CAMERAS
+        ),
+    );
+    let gpi = one(&frames, 33, 1);
+    assert_eq!((gpi.i16(20), gpi.i16(22), gpi.i16(24)), (0, 1000, 0));
+    // Standing still: course unknown.
+    let frames = broadcast(
+        235,
+        &format!(
+            "{}{},[0,0,0]",
+            base(39.9, 25.24, 1204.0, 239.0, 90.0, 0.0, [0.0, 0.0, 90.0]),
+            NO_CAMERAS
+        ),
+    );
+    assert_eq!(one(&frames, 24, 1).u16(26), u16::MAX);
+}
+
 /// ATTITUDE in -pi..pi, inverted flight included, and the heading
 /// 0..359.99 in centidegrees.
 #[test]

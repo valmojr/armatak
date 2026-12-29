@@ -120,6 +120,15 @@ pub(crate) fn gps_raw_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let time_usec = (Utc::now().timestamp_micros().max(0)) as u64;
     // The game position is exact: always a 3D fix, whether armed or not.
     let fix_type = 3u8;
+    let [north, east, _] = velocity_ned(payload);
+    let speed = north.hypot(east);
+    let vel = (speed * 100.0).round().clamp(0.0, (u16::MAX - 1) as f32) as u16;
+    // Course over ground: direction of movement, unknown when (nearly) still.
+    let cog = if speed >= 0.2 {
+        centidegrees(east.atan2(north).to_degrees())
+    } else {
+        u16::MAX
+    };
 
     let mut msg = Vec::with_capacity(30);
     msg.extend_from_slice(&time_usec.to_le_bytes());
@@ -129,8 +138,8 @@ pub(crate) fn gps_raw_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     // eph, epv: no DOP in the game.
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
-    msg.extend_from_slice(&u16::MAX.to_le_bytes());
-    msg.extend_from_slice(&u16::MAX.to_le_bytes());
+    msg.extend_from_slice(&vel.to_le_bytes());
+    msg.extend_from_slice(&cog.to_le_bytes());
     msg.push(fix_type);
     // No satellites in the game: unknown.
     msg.push(u8::MAX);
