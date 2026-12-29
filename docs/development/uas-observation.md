@@ -683,3 +683,64 @@ In game the feed always showed the turret, even from the driver seat: nothing ch
 - `currentVisionMode` per camera. Each camera has its own effect, but the open question from the single-camera version still applies.
 - The old single-session commands are kept but no longer used by the mod.
 
+## Altitudes, the footprint and duplicate markers
+
+### Altitudes
+
+- **Position altitude.** `fnc_extractClientPosition` now returns the height above sea level (`getPosASL`). It used to return `getPos`, the height above the surface below the unit, and MAVLink sent that as `alt` (MSL).
+  - The bad value made UAS Tool place the UAV below the ground. A UAV 239 m above ground on 965 m terrain was sent as 239 m MSL.
+  - KLV already used heights above sea level, so KLV and MAVLink now agree.
+- **What depends on it.**
+  - MAVLink `alt` in GLOBAL_POSITION_INT, GPS_RAW_INT and VFR_HUD.
+  - The home altitude: `alt - rel_alt`, the ground height, in the script and in `state.rs`.
+  - The flat image point in `cameras.rs`, also `alt - rel_alt`.
+  - The CoT `hae` of the EUD, GPS, marker, enemy, digital pointer, sensor-target and UAS CoT messages.
+  - Every caller reads the value once. None of them adds or subtracts the terrain again.
+- **Other altitudes.**
+  - `relative_alt` stays the height above the ground under the UAV.
+  - The legacy image altitude (`fn_extract_uas_camera_data`, and the fallback in `fnc_updateMavlinkBroadcast`) is now the ground point above sea level.
+  - The UAS CoT `hal` is unchanged.
+  - Drawings (`fn_draw_*`, `fn_report_marker`) still use `getPos`.
+- **Geoid.** MAVLink `alt` and KLV tag 15 are MSL, and ATAK and UAS Tool convert them to ellipsoid heights with EGM96. CoT `hae` is an ellipsoid height, but the mod sends the height above sea level there, with no geoid model anywhere in the project.
+  - On the Altis mapping (39.9 N, 25.24 E) the EGM96 geoid is +40.4 m, so ATAK shows CoT positions 40 m too low.
+  - Elsewhere the error ranges from about −105 m to +85 m.
+
+### Footprint from the MAVLink values
+
+The field-by-field audit of the MAVLink telemetry is in [mavlink-telemetry.md](mavlink-telemetry.md).
+
+`telemetry_tests::pinhole_footprint_from_mavlink_matches_the_klv_corners` checks that a ground station can rebuild the KLV footprint from MAVLink alone. It models a pinhole camera from plain geometry:
+- the camera sits at the GLOBAL_POSITION_INT position, `relative_alt` above flat ground;
+- it is oriented by the CAMERA_FOV_STATUS quaternion (NED, looking along x, picture right along y);
+- its corner rays are x ± tan(hfov/2)·y ± tan(vfov/2)·z, cut with the ground plane.
+
+The test compares these corners with the corners the mod writes into the KLV (tags 82 to 89) for the same view. Both sides use one metric map. The UAV is 239 m above flat ground at 965 m MSL.
+
+| View (pitch, yaw, roll, vfov) | Corners up to | MAVLink against KLV |
+|---|---|---|
+| −90°, 45°, 0°, 73.7° (nadir) | 365 m | 0.006 m |
+| −89°, 45°, 0°, 28.1° | 125 m | 0.008 m |
+| −60°, 45°, 0°, 73.7° | 856 m | 0.008 m |
+| −30°, 45°, 0°, 28.1° | 917 m | 0.008 m |
+| −45°, 200°, 10°, 40° | 759 m | 0.007 m |
+| −50°, 300°, −25°, 60° | 2436 m | 0.005 m |
+| −30°, 45°, 0°, 73.7° | top of the picture is sky | neither side has corners |
+
+- **Nadir.** At the nadir the view axis gives no yaw. `fnc_cameraMavlink` now takes the yaw from the picture top there. Before that fix, a camera looking straight down sent yaw 0, which turned the footprint to north.
+- **Real terrain.** A ground station uses its own elevation data for the real place, so its footprint on hilly ground differs from the game's terrain hits. This test covers flat ground only.
+- **The Altis map is stretched.** The Altis transform maps 30720 game metres onto about 41 km, a factor of 1.34. The KLV corners, placed through the mod's map transform, therefore lie about a third farther out than corners computed in real metres from the same angles and height.
+
+### Duplicate air markers
+
+- **UAS Tool's marker.** Its UID comes from AUTOPILOT_VERSION: `uid2` in hex without its trailing zero bytes, then `.` and a transport id the phone assigns.
+  - The mod builds `uid2` from the callsign. For "UAV-1" that is sixteen `00` bytes and `4A01`.
+  - The MAVLink log line shows it as `uastool_uid=…`.
+- **ATAK's KLV sensor marker.** ATAK's video player names it `tag10_tag3` (for example `AR-2 Darter_UAV-1`, type `a-f-A`). That is the second marker.
+- **No mod CoT for the same UAV.** The mod sends no CoT for a UAV while it broadcasts MAVLink (`armatak_uav_mavlink_broadcasting`).
+- **Matching the UIDs is not used.**
+  - It cannot be done reliably, because the transport id is unknown and the separators differ.
+  - ATAK would take the marker over: it blocks that UID's CoT, retypes it `a-f-A`, and removes it when the video closes.
+- **Ways out:**
+  - watch the feed in UAS Tool's own player;
+  - open ATAK's player with a `sensor_uid`;
+  - accept the second marker while ATAK's player is open.

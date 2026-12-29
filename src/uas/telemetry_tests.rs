@@ -46,6 +46,59 @@ fn one(frames: &[Frame], id: u32, component: u8) -> &Frame {
 
 const NO_CAMERAS: &str = r#",[0,0,0],["",-90,0,0,60,34,0,0,0,0],[]"#;
 
+/// Every frame decodes with the CRC extra and length of its definition.
+/// HOME_POSITION and AUTOPILOT_VERSION used to fail this: a wrong CRC extra
+/// (85 instead of 104) and fields out of wire order.
+#[test]
+fn every_broadcast_frame_matches_its_definition() {
+    let frames = broadcast(
+        231,
+        &format!(
+            "{}{}",
+            base(39.9, 25.24, 1204.0, 239.0, 45.0, 12.0, [0.0, 0.0, 45.0]),
+            r#",[1024,576,15],["rtsp://h/uas1_driver",-5,45,0,73.7,45,0,0,0,0],["rtsp://h/uas1_turret",-60,90,0,10.4,5.9,0,0,0,0]"#
+        ),
+    );
+    let mut ids: Vec<u32> = frames.iter().map(|f| f.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(
+        ids,
+        vec![0, 1, 24, 30, 33, 74, 148, 158, 242, 245, 259, 265, 269, 270, 271, 280]
+    );
+    assert!(frames.iter().all(|f| f.system == 231));
+    // Component ids: autopilot 1, gimbal 154, driver camera 100, turret 101.
+    let mut comps: Vec<u8> = frames.iter().map(|f| f.component).collect();
+    comps.sort_unstable();
+    comps.dedup();
+    assert_eq!(comps, vec![1, 100, 101, 154]);
+    decode(&home_position_packet(231, 39.9, 25.24, 965.0));
+}
+
+/// alt is above sea level, relative_alt above the ground under the UAV,
+/// and the home and the flat image point are that ground, above sea level.
+#[test]
+fn altitudes_are_msl_and_above_ground() {
+    let frames = broadcast(
+        232,
+        &format!(
+            "{}{}",
+            base(39.9, 25.24, 1204.0, 239.0, 45.0, 0.0, [0.0, 0.0, 45.0]),
+            NO_CAMERAS
+        ),
+    );
+    let gpi = one(&frames, 33, 1);
+    assert_eq!(gpi.i32(12), 1_204_000, "alt, mm MSL");
+    assert_eq!(gpi.i32(16), 239_000, "relative_alt, mm above ground");
+    assert_eq!(one(&frames, 24, 1).i32(16), 1_204_000, "GPS_RAW_INT alt");
+    assert_eq!(one(&frames, 74, 1).f32(8), 1204.0, "VFR_HUD alt");
+    assert_eq!(one(&frames, 242, 1).i32(8), 965_000, "home: the ground");
+    let fov = one(&frames, 271, 100);
+    assert_eq!(fov.i32(12), 1_204_000, "alt_camera");
+    // Straight down with no measured point: the flat ground below.
+    assert_eq!(fov.i32(24), 965_000, "alt_image");
+    assert_eq!(fov.i32(16), gpi.i32(4));
+}
 
 /// vx north, vy east, vz down (GLOBAL_POSITION_INT), course and speed
 /// (GPS_RAW_INT), climb up (VFR_HUD), from the measured velocity.
