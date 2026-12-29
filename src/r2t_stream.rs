@@ -3574,6 +3574,87 @@ mod tests {
             engine.assert_only(me);
         }
 
+        /// Reads one gray frame from `url` and returns its mean.
+        fn read_back_mean(url: &str) -> f64 {
+            let out = Command::new(ffmpeg_program())
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-i",
+                    url,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1",
+                ])
+                .output()
+                .expect("ffmpeg reader");
+            assert!(
+                !out.stdout.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout.iter().map(|&b| b as f64).sum::<f64>() / out.stdout.len() as f64
+        }
+
+        /// Ticks (game-thread role) -> capture -> mailbox -> encoder thread ->
+        /// ffmpeg -> RTSP server -> ffmpeg reader. Needs a server at
+        /// ARMATAK_E2E_RTSP_URL.
+        #[test]
+        #[ignore]
+        fn synthetic_frames_round_trip_through_rtsp() {
+            let url = std::env::var("ARMATAK_E2E_RTSP_URL").expect("ARMATAK_E2E_RTSP_URL");
+            let (dev, ctx) = device();
+            let engine = WarpEngine::new(&dev, 2048, 2048);
+            let me = std::thread::current().id();
+            let mut session =
+                Session::start("synthetic".into(), 15, Mode::Publish, url.clone()).unwrap();
+            session.shared.stall_ms.store(1000, Ordering::Relaxed);
+            let phase = |value: f32, secs: f64, session: &mut Session| {
+                engine.surface.fill(&ctx, value);
+                let start = Instant::now();
+                let reader = {
+                    let url = url.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs_f64(secs / 2.0));
+                        read_back_mean(&url)
+                    })
+                };
+                // Keep ticking until the reader is done, so the publisher never idles.
+                while (start.elapsed().as_secs_f64() < secs || !reader.is_finished())
+                    && start.elapsed().as_secs_f64() < secs * 4.0
+                {
+                    tick_for(session, &engine, 0.05);
+                }
+                reader.join().unwrap()
+            };
+            let dark = phase(100.0 / 255.0, 8.0, &mut session);
+            let bright = phase(200.0 / 255.0, 8.0, &mut session);
+            let running = session.shared.render();
+
+            // Ticks stop: the stream is held with the last frame (paused).
+            std::thread::sleep(Duration::from_millis(2000));
+            let stalled = session.shared.render();
+            let child_gone = lock(&session.shared.child).is_none();
+
+            let stopped = session.stop_with(&engine);
+            println!("E2E dark_mean={dark:.2} bright_mean={bright:.2}");
+            println!("E2E running: {running}");
+            println!("E2E stalled: {stalled}");
+            println!("E2E stopped: {stopped}");
+            let calls = engine.assert_only(me);
+            println!("E2E engine_calls={calls} all_on_ticking_thread=true");
+            assert!((dark - 100.0).abs() < 8.0, "dark {dark}");
+            assert!((bright - 200.0).abs() < 8.0, "bright {bright}");
+            assert_eq!(status_field(&stalled, "state"), "paused_no_ticks");
+            assert!(!child_gone);
+        }
     }
 }
 
