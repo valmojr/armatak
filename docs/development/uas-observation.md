@@ -211,6 +211,204 @@ After a stop it keeps returning the final values.
 
 **Watched in ATAK over WiFi.** The scripted-camera R2T ran for 5 minutes into ATAK on a phone: 4216 frames delivered at 14.7 fps on average, one ffmpeg start, 54 keepalive re-sends and no drop while the texture was frozen. The game ran at 38 to 65 fps, with `tick_ms_avg` 1.1 ms and `tick_ms_max` 24 ms. That run used `r2t(name,1.0)` on a 512x512 texture and published 512x512: the picture looked about 4:3 on the phone while the in-game control looked 16:9 (see the aspect notes below).
 
+### Publishing the UAV camera from the mod
+
+The mod publishes the turret camera of the UAV the player is connected to. There is no separate switch: it rides on the existing client UDP socket and MAVLink broadcast.
+
+**Settings.** The URL is the one the UAV already announces: the UAV's 3DEN video URL first, then the Video Feed URL of the client dialog (`fnc_resolveVideoUri`).
+- The camera is published only when that URL is `rtsp://` or `rtsps://` and its host is this machine: `127.x`, `localhost`, `[::1]`, `0.0.0.0` or this machine's LAN address. Any other URL (an external camera, `rtp://`) is announced unchanged and nothing is published.
+- **Announced URL.** Whatever ATAK receives (MAVLink `VIDEO_STREAM_INFORMATION`, the mDNS advertisement) has a loopback host replaced by the LAN address. That address comes from `uas:lan_ip [eudAddress]`: the IPv4 of the interface that routes to the EUD, else of the default route; it never resolves names and never returns loopback. If it is unknown, the placeholder `rtsp://undefined:554/fpv` is announced instead of a loopback URL, and a warning is logged once.
+- The publisher itself still uses the URL as configured, e.g. `rtsp://127.0.0.1:8554/uas1`, so a server on the same PC is reached over loopback.
+- Fixed in passing: in the old `fnc_resolveVideoUri`, the `exitWith` inside `if (!isNull _uav) then {...}` only left the `then` block, so the 3DEN URL was never returned. The 3DEN URL now does take priority, as the code intended.
+- Not covered: the server-side video CoT (`fn_send_uas_video_cot`, sent by the CoT router) still sends the raw 3DEN URL. A 3DEN URL with `127.0.0.1` would reach ATAK there unchanged; use the LAN address in 3DEN URLs.
+
+**Lifecycle.** `fnc_updateCameraStream` runs from the MAVLink broadcast handler every 0.5 s.
+- It starts the stream when the EUD is connected, the player and the connected UAV are alive and the URL qualifies, and it stops it otherwise. A UAV switch stops the old stream and starts the new one. A failed start is retried every 10 s, with one notification per distinct error.
+- `fnc_startCameraStream` does the following:
+  - It stops any previous session, including one started by a pasted script.
+  - It calls `uas:r2t_publish ["armatakuas", 15, url, 1024, 576]`.
+  - It creates a `camera` with `cameraEffect ["Internal", "Back", "armatakuas"]`.
+  - It adds one `EachFrame` handler, the `Ended` and `MPEnded` mission handlers and the player's `Killed` and `Respawn` handlers.
+- `fnc_cameraStreamFrame` is the `EachFrame` handler and the only caller of `uas:r2t_tick`. Each frame it does the following:
+  - It stops the stream if the UAV is gone or dead, if the player is dead or if the connected UAV changed.
+  - It keeps a 2x2 pixel `RscPicture` showing the texture in the bottom-left corner of displays 46 (mission), 12 (map), 160 (UAV terminal) and 49 (pause menu) when they exist, and recreates a control whose display went away and came back.
+  - It moves the camera, then ticks.
+- `fnc_stopCameraStream` is idempotent. It removes the five handlers, deletes the controls, terminates and destroys the camera and calls `uas:r2t_stop`. `fnc_stopMavlinkBroadcast` calls it, so the existing disconnect paths (EUD disconnected, socket errors) also stop the stream.
+- If the mission is left without `Ended`, the ticks stop, the extension reports `stalled_no_ticks` after 3 s and stops ffmpeg; the next start calls `uas:r2t_stop` first.
+- Nothing depends on the UAV terminal or on `avterminalpip`.
+
+**Pose and zoom: the feed is the engine's view of one source.** The rule is that the feed shows what the player would see in that UAV's driver or turret view: the same position, direction, up vector and zoom. Nothing is offset or reframed, for any UAV model.
+- **Sources.**
+  - Each stream has an explicit source, `"turret"` or `"driver"` (`armatak_uav_camSource`).
+  - `fnc_cameraSources` reads both from the UAV's config, as the engine defines its views. `fnc_cameraPose [uav, source]` resolves the pose of one source for the current frame.
+  - The default at start is the seat the player holds in the terminal, else the turret when the UAV has one. Superseded: both sources are now published, one path each (see "Driver and turret cameras").
+- **Placement.** The camera is attached to the UAV at the source's memory point (`attachTo [uav, [0,0,0], point, false]`), and its direction and up are set relative to the UAV each frame. It moves with the vehicle as rendered.
+  - **Why:** the earlier `setPosASL` each frame placed it where the UAV was when the script ran, one frame behind the rendered airframe.
+  - **What is not followed:** with `false`, the camera follows the point's position but not the rotation of its bone, so the direction is set explicitly.
+- **Turret:**
+  - **Position:** the turret's `memoryPointGunnerOptics`, the point the engine puts the gunner optics camera at; else `uavCameraGunnerPos`.
+  - **Direction:** the turret weapon's `weaponDirection` (turret `[0]`, else the first turret with gunner optics), which is the engine's record of where the turret points; else the `uavCameraGunnerPos` → `uavCameraGunnerDir` memory pair.
+  - **Up vector:** from the UAV's up vector, as for a yaw and pitch turret mounted on the airframe.
+  - **Default zoom:** `initFov` of the first `OpticsIn` class.
+- **Driver:**
+  - **Position:** `memoryPointDriverOptics`, else `uavCameraDriverPos`.
+  - **Direction:** the body's forward axis, turned by `initAngleX`/`initAngleY` of the view class (`ViewOptics` with a driver optics model, else `ViewPilot`), fixed to the body. Both are 0 on the Darter and the Greyhawk.
+  - The `uavCameraDriverPos` → `uavCameraDriverDir` pair is not used: it belongs to the terminal's small picture, and in game it was 15.0 to 15.1° away from the engine's driver view.
+  - The Darter has no `pilotCamera` class, so `getPilotCameraDirection` does not apply.
+  - **Default zoom:** `initFov` of `ViewOptics` when the UAV has a `driverOpticsModel`, else of `ViewPilot`.
+- **Examples from the game's config:**
+  - AR-2 Darter: turret optics `PIP0_pos`, Wide `initFov` 0.5, Medium 0.1, Narrow 0.0286; driver optics `pip_pilot_pos`, `ViewOptics` `initFov` 0.75.
+  - MQ4A Greyhawk: turret optics `commanderview`; driver optics `PiP0_pos`.
+- **When the player is in that view** (`cameraOn` is the UAV, the player holds that seat in `UAVControl`, and `cameraView` is `GUNNER` or `INTERNAL`): the player's own camera is copied exactly. Position, direction, up and zoom all come from it.
+  - The zoom is measured from the screen projection of a point 0.57° off axis, which gives tan(hfov/2), as `CBA_fnc_getFov` does. `camSetFov` is given tan(hfov/2) × safeZoneH / safeZoneW.
+  - In game that formula read 0.5 in the Darter's turret view, the `initFov` of its Wide optic, so it is in the same unit as the config.
+  - The status log says whether a frame was exact (`exact_view=true`).
+- **What cannot be read outside the view.**
+  - **Zoom:** there is no command for the zoom of a view the player is not in. The feed uses the last zoom measured in that view, else the config `initFov`. A zoom change made in the terminal's small picture, or by another player, is not seen.
+  - **Free look:** the driver's free look is not followed either.
+- **Airframe:** in its internal views the engine does not draw the vehicle's exterior, while a scripted camera draws it. No generic way is known to hide one object from one scripted camera only. `hideObject` would also hide the UAV from the player's own view. The feed therefore shows whatever exterior parts are visible from the engine-defined position and direction; nothing is moved to avoid them.
+- **Diagnostic:** for the turret, about every second the resolver measures two angles, in degrees: between the memory point pair and `weaponDirection`, and between the `lockedCameraTo` target and `weaponDirection`. The 30 s status log line carries `source`, `exact_view`, `fov` and `turret_check=[memory, lock]`, with -1 for not available.
+- **More checks while the player is in the view**, also in the status log:
+  - `pos_check=[distance, speed, ratio]`: the distance from the engine view to our point, the UAV speed, and that distance over the distance flown in one frame. A ratio near 1 confirms a one-frame lag in the measurement.
+  - `driver_check`: the angle between the engine driver view and our config driver direction. It should be near 0.
+
+**Vision modes.** The R2T camera has its own effect, set with `"armatakuas" setPiPEffect [0|1|2]` (normal, night vision, thermal). The handler applies `currentVisionMode` of the source's crew member (`gunner` for the turret, `driver` for the driver) when it changes. This was trivial to add but is not verified: whether that command reports the mode the player selected in the turret is the open question. The thermal palette is the default one.
+
+**Aspect.**
+- **What `r2t(name, aspect)` does.** Its second argument is the aspect of the projection, not of the texture; the texture size comes from `#(argb,w,h,1)`.
+- **The stretched test run.** It rendered a 1:1 projection into a 512x512 texture and published it square. The in-game control was 0.4 x 0.3 GUI units, which is wider than square on screen. So at least one side showed the square frame at a non-square shape: the control in game, or the phone player, which may fit the frame to its view. Which one was not confirmed in game.
+- **What the mod renders.** It renders `#(argb,1024,1024,1)r2t(armatakuas,1.7778)`: a 16:9 projection into a square power-of-two texture. A round object therefore sits in the texture as an ellipse 1.78 times taller than wide. `uas:r2t_publish` area-resamples it to a 16:9 frame with square pixels, which makes it round again. No sample aspect ratio metadata is needed.
+- **Confirmed in game.** The engine honours the aspect argument. In the raw texture saved with `uas:r2t_read`, a sphere is taller than wide, and it is round in the 16:9 frame and in ATAK.
+- **Texture size and the PiP quality setting.**
+  - The engine does not always deliver the size asked for. Every status line of the in-game runs shows `src=512x512` for the requested 1024x1024, and the engine's own UAV terminal texture `avterminalpip0` was also 512x512.
+  - The owner's `Arma3.cfg` has `pipQuality=2`. The wiki's example output of `getVideoOptions` gives `pipQuality` as a size in pixels: 2048 for `pipQualityName` "VeryHigh". So the PiP quality video option sets the render-to-texture size, and at the owner's setting that size is 512.
+  - **Confirmed in game:** PiP Low gave 512x512, and Ultra gave 2048x2048, although the texture string asks for 1024x1024. The texture size is the player's PiP setting, not ours.
+- **Earlier claim corrected.** The note above claimed that the width was kept 1:1 at 1024x576. That held only for a 1024 texture. With the 512 texture delivered in game, the frame published as 1024x576 was upscaled 2x.
+- **One constant output size.** `uas:r2t_publish [name, fps, url, 1024, 576]` always publishes exactly 1024x576, resampled from any texture size, up or down.
+  - The previous rule (never upscale, publish 512x288 from a 512 texture) changed the output size when the PiP setting changed mid-session. In game at 21:13:02 the output went from 512x288 to 1024x576 and ffmpeg restarted. ATAK retried once in the same second, was told "no stream is available" and never came back.
+  - A source size change no longer touches ffmpeg.
+- **Being honest about detail.** The status field `detail` reads `full` or `limited_by_source_upscaled_x2.00` (output pixels per source pixel), from the last frame actually converted. `fnc_checkCameraTexture` tells the player once per mission, and again only if the case changes:
+  - **Texture smaller than 1024x576:** "Your PiP quality video setting (Low) renders the UAV camera at 512x512 pixels. ATAK still receives 1024x576, but upscaled, with less detail. For a sharper picture raise Options, Video, PiP quality."
+  - **Texture larger than 1024:** a note that it costs frame rate for detail the stream drops, and that a PiP quality giving 1024x1024 is enough.
+  - **PiP disabled** (`isPiPEnabled` false): nothing is rendered, the stream is not started, and the player is told once.
+- **Other sizes.** The resampler handles any source size, square or not. `uas:r2t_start` keeps its old behaviour: an integer downscale to fit 1280.
+
+**Cost**, measured on this PC with Arma running:
+- **Encoder thread, per frame, release build** (`convert_cost`):
+  - 512²→512²: 2.1 to 3.4 ms.
+  - 1024²→1024x576: 6.7 to 9.0 ms, about 12% of one core at 15 fps.
+  - 2048²→1024x576: 14 to 18 ms.
+
+  This work is off the game thread.
+- **Game thread, per captured frame** (`warp_capture_cost`, on the CPU WARP device): 0.27 ms at 512² and 1.1 to 1.2 ms at 1024² (max 2.1 ms). That is about 0.9 ms more per captured frame for the 1024² texture, taken by the mapped copy of 4 MB instead of 1 MB. In game the texture was 512², so this 1024² cost has not been paid there yet. The GPU render at 1024² was not measured.
+
+**Tests.**
+- `publish_size_is_exact_and_validated`: exactly 1024x576 from seven source sizes (256² to 2048², 2048x1024, 1280x720, 1024x512), flat colours exact, weights summing to one, size limits (even, 16 to 1920).
+- `circle_stays_round_at_16_9`: an ellipse drawn as a 16:9 projection draws a circle, in 1024², 2048², 512² and 2048x1024 textures. It comes out as a 300 px circle within 2 px at 1024x576, upscaled or not. The old path keeps it 1.78 times taller.
+- `circle_stays_round_through_rtsp` (ignored, `ARMATAK_TEST_MEDIAMTX`): the same frame goes through x264, a MediaMTX on a free port and ffmpeg decoding. It decodes at 1024x576 with the circle 300.0 x 300.4 px (ratio 0.999).
+- `source_size_change_keeps_the_same_reader` (ignored, `ARMATAK_TEST_MEDIAMTX`):
+  - **Setup:** one ffmpeg RTSP reader reads 12 s from our own MediaMTX (3 s read timeout, free port) while the source changes from 512² to 2048² to 1024².
+  - **Result:** the reader received 164 frames over 13.5 s and ended cleanly. `out` stayed 1024x576 with one ffmpeg start, and `detail` read `limited_by_source_upscaled_x2.00` for 512² and `full` for 2048².
+- `paused_ticks_keep_the_same_reader` (ignored, same setup):
+  - **Setup:** ticks stop for 7 s, more than twice the server's read timeout, with the real 1 s stall threshold of the test.
+  - **Result:** the state was `paused_no_ticks` at 4 s and 7 s with ffmpeg running, and `keepalive` went from 0 to 16. One reader received 198 frames over 15.1 s without reconnecting, the state returned to `running` with one ffmpeg start, and stop took 42 ms.
+- `lan_ip_is_never_loopback`, `peer_host_is_parsed_without_dns`.
+
+#### In-game results, AR-2 Darter, 2.22.0.154258
+
+**What worked.** The owner watched the stream in ATAK over Tailscale on two phones at once. The picture is round and follows the turret.
+- The last session ran from 20:31 to 20:40 with one ffmpeg start and a steady 15 fps.
+- `tick_ms_avg` was about 1 ms, with a maximum of 74 ms.
+- The game ran mostly at 50 to 110 fps.
+- The aspect, the LAN URL, the lifecycle and the hidden controls held throughout.
+
+**Skids in the picture.** The Darter's landing skids filled the top of the frame when the player was not in the gunner view.
+- **Position:** the camera was at `PiP0_pos`, the same point the engine uses for the Darter's turret optics (`memoryPointGunnerOptics`).
+- **Direction:** it came from the memory point pair, which did not match the turret (see the next item), and the skids are above that point.
+- **Exterior model:** the engine does not draw the vehicle's exterior in its own internal views, but a scripted camera does. No generic mechanism to hide it from one scripted camera is known (see Pose and zoom).
+- **What changed:** following the owner's decision, nothing is offset. The pose is now the engine-defined one for the source, with the turret's real direction. Whether skids still show at the angles where the engine's own view does not show them is the first check of the test plan.
+
+**Turret direction.**
+- **What was seen:** the turret had been told `lockCameraTo [sphere, [0]]`, yet the sphere was at the left of the frame, not the centre.
+- **What it means:** our camera, built from the memory point pair, was not looking where the turret looked. Three explanations remain open:
+  - the pair does not follow the turret animation outside the gunner view;
+  - the lock did not take effect on turret `[0]`;
+  - these are the wrong points.
+- **What changed:** the direction now comes from `weaponDirection`, which is the turret's real aim whatever the cause. The `turret_check` angles in the log tell the causes apart on the next run:
+  - a large memory angle means the pair does not follow the turret or is the wrong pair;
+  - a large lock angle means the lock did not take effect.
+
+**Texture size.** Covered under Aspect above.
+
+**The long freeze.** From 20:15:40 to 20:19:42 `keepalive` rose from 57 to 631 and `repeat` grew, while ticks kept coming. The conclusion is that the single-player game was paused.
+- The test script logs every `sleep 5`, but its lines arrived at 20:15:21, 20:15:40, 20:17:24 and 20:19:42: gaps of 19, 104 and 138 s.
+- `sleep` counts simulation time, which stops in the single-player pause menu, so the gaps are pauses. In the same samples the game ran at 100 to 124 fps, typical of a menu.
+- EachFrame kept firing, but with the scene paused the texture was not renewed, and the keepalive held the RTSP session as designed. ATAK then shows a still picture, which is correct while the game is paused.
+- The pause menu (display 49) is now one of the displays that get a hidden control. Whether that renews the texture during the pause is not verified; nothing moves then anyway.
+
+**Tick maximum.**
+- **Where it came from:** in the last session `tick_ms_max` was 0.81 ms at 2.5 s of uptime and 74.39 ms by 31 s.
+- **Why it is lock wait:** `lock_ms_max` was the same 74.39 ms, while `hold_ms_avg` was 0.35 ms. The time went in waiting for the engine's graphics lock, not in our copy.
+- **What fell in that window:** the script's `uas:r2t_read` at 20:31:46, whose blocking map stalls the GPU, and the player leaving the terminal. The first run's 44 ms maximum fell inside the pause window.
+- **Why it stays:** the wait is inside `RVExtensionGLock`, which has no non-blocking form, so there is no cheap way to avoid it.
+- **What changed:** the status now has `hold_ms_max`, so the next run shows whether any slow tick is our own work.
+
+**Vision modes.** They stayed at 0 in every sample; NVG and thermal remain unverified.
+
+#### In-game results, per-source version, AR-2 Darter, 21:10 to 21:13
+
+**What worked.**
+- **Turret, terminal closed:** with the turret locked on the sphere, the sphere was dead centre in the feed and `turret_check` stayed at `[0,0]`. It briefly read `[1.3,22.7]` while the lock was being changed.
+- **Driver view, from inside:** the ground framing matched the screen.
+- **PiP quality:** confirmed as what sets the texture size (see Aspect).
+
+**Fixed after this run.**
+- **PiP change dropped the viewer.** At 21:13:02 the output size changed and ffmpeg restarted, and ATAK did not reconnect. The output is now always 1024x576.
+- **Pause dropped the viewer.** Ticks stopping stopped ffmpeg after 3 s, with the same effect on ATAK. The last frame is now held for 5 minutes (`paused_no_ticks`).
+- **Airframe in the wrong place in the driver view.** The screen showed the skids at the top, while the feed showed the camera ball at the left and a rotor arm.
+  - **What was measured:** the distance from the engine view to the config point varied from 0.13 to 0.68 m while flying. In model space it moved backwards as the UAV flew forwards, from y = +0.05 to y = −0.57 m.
+  - **What it suggests:** a frame offset between where positions are read and where the UAV is drawn. That is consistent with the inference, but not proven: the speed was not logged.
+  - **What changed:** the camera is now attached at the point, and `pos_check` measures the ratio to one frame of flight on the next run.
+- **Driver direction 15° off outside the view.** The engine driver view and the `pip_pilot` memory pair differed by 15.0 to 15.1° throughout.
+  - **What changed:** the driver direction is now the body's forward axis turned by the view class's `initAngleX`/`initAngleY` (0 on the Darter), which is the generic definition of a driver view.
+  - **Inferred, not seen:** that the pair is pitched 15° relative to the body. The model is binarized and its memory points could not be read; `driver_check` confirms it on the next run.
+
+**Cost at 2048x2048 (PiP Ultra).**
+- **Our share on the game thread:**
+  - At 512x512, `hold_ms_avg` was about 0.4 ms per captured frame.
+  - After the switch to 2048x2048, it was about 5 to 6 ms per captured frame, worked out from the running averages between ticks 2058 and 2648 (0.51 to 1.58 ms).
+  - That is 75 to 90 ms per second at 15 captures per second. It includes the script's `r2t_read` (42 ms) and screenshot; the 798 ms `tick_ms_max` is the screenshot.
+- **The frame rate:** it was already 52 to 73 fps at 512x512 from 21:11:37 onwards, before the switch, and 47 to 64 fps at 2048x2048. So the fall from about 80 to 50 fps is not mainly our readback. The engine rendering the camera at 4 times the pixels, and the flight itself, are the other costs.
+- **A GPU downscale was not added.** It would need a mip-mapped texture, a typed view and `GenerateMips` on the engine's device context, under its lock. That is not simple enough to add untested in game.
+- **Recommendation:** the PiP quality level that gives 1024x1024, the stream's own size. The texture-size notice tells the player when the setting is larger.
+- **WARP reference:** 0.27 ms at 512², 1.1 ms at 1024² and 4.4 ms at 2048² per captured frame.
+
+**Not tested yet:** the turret view from inside, the Greyhawk, NVG and thermal.
+
+#### In-game test plan (changes after 21:13 only)
+
+**Preparation, with Arma closed:** copy `target/release/armatak.dll` over `armatak_x64.dll`. Watch the stream in ATAK throughout.
+
+1. **PiP change mid-stream.**
+   - While publishing, change Options, Video, PiP quality from Low to Ultra and back.
+   - Expected: ATAK keeps the same session without a reconnect, and `ffmpeg_starts` stays 1. `out=1024x576` throughout, with `detail=limited_by_source_upscaled_x2.00` at Low and `full` at Ultra. Each change brings its notice once.
+2. **Pause.**
+   - Press Escape for 60 s, then resume.
+   - Expected: `state=paused_no_ticks` during the pause, ATAK shows the still picture and resumes live without reconnecting, and `ffmpeg_starts` stays 1.
+3. **Stop still immediate.**
+   - Disconnect the UAV while paused or live.
+   - Expected: `uas:r2t_status` shows `state=stopped` at once, and ATAK loses the stream.
+4. **Driver view position.**
+   - Fly the Darter forward at speed in the driver view, then close the terminal.
+   - Expected: the skids, camera ball and rotor arms appear in the feed where they appear on screen.
+   - The log's `pos_check` ratio is near 1 if the earlier 0.13 to 0.68 m was one frame of lag.
+5. **Driver direction.**
+   - Enter and leave the driver view.
+   - Expected: the feed does not jump by 15°, and `driver_check` is near 0 while inside.
+6. **Not yet covered, still to test:**
+   - the turret view from inside, compared with the screen, at the three zoom steps;
+   - the same steps on a Greyhawk;
+   - NVG and thermal.
 
 The Windows x64 release DLL and four HEMTT development PBOs built successfully. HEMTT handed off to Steam. The Arma 3 launcher opened, and no game mission was observed. The workspace-wide formatting and strict Clippy gates have outstanding baseline findings. Cargo LLVM coverage is pending on a host with the instrumentation tool installed.
 
