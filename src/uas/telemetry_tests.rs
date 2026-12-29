@@ -83,6 +83,42 @@ fn attitude_ranges() {
     assert_eq!(one(&frames, 74, 1).i16(16), 0);
 }
 
+/// Fields the game cannot give are sent as the spec's "unknown".
+#[test]
+fn unknown_fields_use_the_spec_values() {
+    let frames = broadcast(
+        237,
+        &format!(
+            "{}{}",
+            base(39.9, 25.24, 1204.0, 239.0, 45.0, 0.0, [0.0, 0.0, 45.0]),
+            NO_CAMERAS
+        ),
+    );
+    let sys = one(&frames, 1, 1);
+    assert_eq!(sys.u16(14), u16::MAX, "voltage_battery");
+    assert_eq!(sys.i16(16), -1, "current_battery");
+    assert_eq!(sys.i8(30), 80, "battery_remaining: the fuel");
+    let gps = one(&frames, 24, 1);
+    assert_eq!((gps.u16(20), gps.u16(22)), (u16::MAX, u16::MAX), "eph, epv");
+    assert_eq!(gps.u8(29), u8::MAX, "satellites_visible");
+    let cam = one(&frames, 259, 100);
+    assert!(cam.f32(8).is_nan() && cam.f32(12).is_nan() && cam.f32(16).is_nan());
+    let home = one(&frames, 242, 1);
+    assert!((0..4).all(|i| home.f32(24 + 4 * i).is_nan()), "home q");
+    // Timestamps: milliseconds since the extension loaded, not the epoch.
+    let t = time_boot_ms();
+    for (id, comp) in [
+        (33, 1),
+        (30, 1),
+        (271, 100),
+        (265, 100),
+        (259, 100),
+        (280, 154),
+    ] {
+        let ms = one(&frames, id, comp).u32(0);
+        assert!(ms <= t && t - ms < 60_000, "time_boot_ms of {id}");
+    }
+}
 
 /// AUTOPILOT_VERSION carries the same identity, now at the wire offsets:
 /// uid after capabilities, uid2 after the 60 base bytes.

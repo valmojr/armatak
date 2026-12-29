@@ -103,20 +103,24 @@ pub(crate) fn mission_ack_packet(
 }
 
 pub(crate) fn gps_raw_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let time_usec = (Utc::now().timestamp_millis().max(0) as u64) * 1_000;
-    let fix_type = if payload.flying { 3u8 } else { 2u8 };
+    // UNIX epoch, which the spec allows for time_usec.
+    let time_usec = (Utc::now().timestamp_micros().max(0)) as u64;
+    // The game position is exact: always a 3D fix, whether armed or not.
+    let fix_type = 3u8;
 
     let mut msg = Vec::with_capacity(30);
     msg.extend_from_slice(&time_usec.to_le_bytes());
     msg.extend_from_slice(&((payload.lat_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((payload.lon_deg * 1e7).round() as i32).to_le_bytes());
     msg.extend_from_slice(&((payload.alt_msl_m * 1000.0).round() as i32).to_le_bytes());
+    // eph, epv: no DOP in the game.
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.push(fix_type);
-    msg.push(10);
+    // No satellites in the game: unknown.
+    msg.push(u8::MAX);
     build_v1_packet(payload.system_id, payload.component_id, 24, &msg, 24)
 }
 
@@ -246,8 +250,10 @@ pub(crate) fn system_status_packet(system_id: u8, battery_remaining_pct: i8) -> 
     msg.extend_from_slice(&sensors.to_le_bytes());
     msg.extend_from_slice(&sensors.to_le_bytes());
     msg.extend_from_slice(&sensors.to_le_bytes());
-    msg.extend_from_slice(&500u16.to_le_bytes());
-    msg.extend_from_slice(&12000u16.to_le_bytes());
+    // load: no main loop to measure (the spec has no unknown value, 0).
+    msg.extend_from_slice(&0u16.to_le_bytes());
+    // No battery voltage or current in the game: UINT16_MAX and -1, unknown.
+    msg.extend_from_slice(&u16::MAX.to_le_bytes());
     msg.extend_from_slice(&(-1i16).to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
@@ -389,10 +395,12 @@ pub(crate) fn camera_information_packet_for_component(
 
     let mut msg = Vec::with_capacity(235);
     msg.extend_from_slice(&time_boot_ms().to_le_bytes());
-    msg.extend_from_slice(&0x010100FFu32.to_le_bytes());
-    msg.extend_from_slice(&2.8f32.to_le_bytes());
-    msg.extend_from_slice(&6.4f32.to_le_bytes());
-    msg.extend_from_slice(&4.8f32.to_le_bytes());
+    // firmware_version 0, focal length and sensor size NaN: not known (a
+    // game camera has a field of view, no lens or sensor).
+    msg.extend_from_slice(&0u32.to_le_bytes());
+    msg.extend_from_slice(&f32::NAN.to_le_bytes());
+    msg.extend_from_slice(&f32::NAN.to_le_bytes());
+    msg.extend_from_slice(&f32::NAN.to_le_bytes());
     msg.extend_from_slice(&flags.to_le_bytes());
     msg.extend_from_slice(&format.width.to_le_bytes());
     msg.extend_from_slice(&format.height.to_le_bytes());
