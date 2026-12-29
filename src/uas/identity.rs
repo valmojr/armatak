@@ -77,6 +77,20 @@ pub(crate) fn uid2_from_uuid(entity_uuid: &str) -> [u8; 18] {
     uid2
 }
 
+/// The UID UAS Tool gives its marker for this vehicle, before the
+/// `.<transport id>` it appends on the first connection: AUTOPILOT_VERSION
+/// `uid2` as upper-case hex with the trailing zero bytes dropped, or `uid` in
+/// hex when `uid2` is all zeros. The transport id is the phone's own number.
+pub(crate) fn uastool_uid(mavlink_identity: &str) -> String {
+    let uid2 = uid2_from_uuid(mavlink_identity);
+    let end = uid2.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    if end == 0 {
+        format!("{:X}", uid64_from_uuid(mavlink_identity))
+    } else {
+        uid2[..end].iter().map(|b| format!("{b:02X}")).collect()
+    }
+}
+
 pub(crate) fn fixed_string<const N: usize>(value: &str) -> [u8; N] {
     let mut bytes = [0u8; N];
     let raw = value.as_bytes();
@@ -99,6 +113,24 @@ mod tests {
     use super::*;
 
     const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+
+    /// The ground station's marker UID (from AUTOPILOT_VERSION uid2) and the
+    /// UID ATAK's player gives the KLV sensor marker (tag 10 + "_" + tag 3)
+    /// never meet: that marker is a second one, not the UAS Tool marker.
+    #[test]
+    fn uastool_marker_uid_and_klv_marker_uid_differ() {
+        // AUTOPILOT_VERSION is built from the callsign identity.
+        let identity = stable_mavlink_identity("UAV-1", UUID);
+        let uid2 = uid2_from_uuid(&identity);
+        assert_eq!(uid2[..16], [0u8; 16], "no hex pairs in the callsign");
+        // "UAV-1" sums to 330 = 0x014A, stored low byte first.
+        assert_eq!(uastool_uid(&identity), format!("{}4A01", "00".repeat(16)));
+        // A hex UUID identity keeps all 16 bytes.
+        assert!(uastool_uid(UUID).starts_with("00112233445566778899AABBCCDDEEFF"));
+        let klv_uid = format!("{}_{}", "AR-2 Darter", "UAV-1");
+        assert!(!uastool_uid(&identity).starts_with(&klv_uid));
+        assert_ne!(klv_uid, uastool_uid(&identity));
+    }
 
     #[test]
     fn maps_arma_vehicle_types_to_mavlink_types() {
