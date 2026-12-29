@@ -4256,4 +4256,80 @@ mod net_tests {
         );
         assert!(took < Duration::from_secs(3));
     }
+    /// Server absent at start, comes up, then stops. Needs
+    /// ARMATAK_TEST_MEDIAMTX pointing at a mediamtx executable.
+    #[test]
+    #[ignore]
+    fn server_coming_back_is_picked_up_and_losing_it_is_reported() {
+        let exe = std::env::var("ARMATAK_TEST_MEDIAMTX").expect("ARMATAK_TEST_MEDIAMTX");
+        let port = free_port();
+        let url = format!("rtsp://127.0.0.1:{port}/back");
+        let dir = std::env::temp_dir().join(format!("armatak-mtx-{port}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = fast_shared(url.clone());
+        let enc = start_encoder(&sh);
+
+        feed(&sh, 100, 1.5);
+        let before = sh.render();
+        assert_eq!(field(&before, "state"), "unreachable", "{before}");
+
+        let mut server = start_mediamtx(&exe, port, &dir);
+        let up = Instant::now();
+        while field(&sh.render(), "state") != "running" && up.elapsed() < Duration::from_secs(15) {
+            feed(&sh, 100, 0.5);
+        }
+        let recovered_s = up.elapsed().as_secs_f64();
+        let reader = {
+            let url = url.clone();
+            std::thread::spawn(move || read_back_mean(&url))
+        };
+        while !reader.is_finished() && up.elapsed() < Duration::from_secs(40) {
+            feed(&sh, 100, 0.5);
+        }
+        let mean = reader.join().unwrap();
+        feed(&sh, 100, 1.0);
+        let running = sh.render();
+
+        // Frozen texture for twice the server read timeout: keepalive must
+        // hold the session, with no ffmpeg restart.
+        freeze(&sh, 6.0);
+        let frozen = sh.render();
+        feed(&sh, 100, 1.0);
+
+        let _ = server.kill();
+        let _ = server.wait();
+        let down = Instant::now();
+        while field(&sh.render(), "state") == "running" && down.elapsed() < Duration::from_secs(15)
+        {
+            feed(&sh, 100, 0.5);
+        }
+        let lost_s = down.elapsed().as_secs_f64();
+        feed(&sh, 100, 1.0);
+        let after = sh.render();
+        let took = stop(&sh, enc);
+
+        println!("BACK before: {before}");
+        println!("BACK running (recovered after {recovered_s:.1} s, mean={mean:?}): {running}");
+        println!("BACK frozen 6 s: {frozen}");
+        println!("BACK after server stop (detected after {lost_s:.1} s): {after}");
+        println!("BACK stop_ms={}", took.as_millis());
+        assert_eq!(field(&running, "state"), "running", "{running}");
+        let fps: f64 = field(&running, "fps_real").parse().unwrap();
+        assert!(fps > 8.0, "{running}");
+        let mean = mean.expect("read back a frame");
+        assert!((mean - 100.0).abs() < 8.0, "mean {mean}");
+        assert_ne!(field(&after, "state"), "running", "{after}");
+        let ka_before: u64 = field(&running, "keepalive").parse().unwrap();
+        let ka_after: u64 = field(&frozen, "keepalive").parse().unwrap();
+        assert!(
+            ka_after - ka_before >= 12,
+            "keepalive {ka_before}->{ka_after}"
+        );
+        assert_eq!(field(&frozen, "state"), "running", "{frozen}");
+        assert_eq!(field(&frozen, "ffmpeg_starts"), "1", "{frozen}");
+        let d0: u64 = field(&running, "delivered").parse().unwrap();
+        let d1: u64 = field(&frozen, "delivered").parse().unwrap();
+        assert!(d1 > d0 + 10, "delivered {d0}->{d1}");
+        assert!(took < Duration::from_secs(3));
+    }
 }
