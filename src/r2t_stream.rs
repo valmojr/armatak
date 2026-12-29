@@ -35,6 +35,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+/// Output frames are box-downscaled by an integer factor to fit this edge.
+const MAX_OUT_EDGE: u32 = 1280;
+/// Bounds of an explicit publish size (`uas:r2t_publish`).
+const MIN_OUT_EDGE: u32 = 16;
+const MAX_PUBLISH_EDGE: u32 = 1920;
 /// What a tick does. The first three are diagnostics with no encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -336,6 +341,158 @@ mod job {
                 }
             }
         }
+    }
+}
+
+// --------------------------------------------------------------- conversion
+
+/// Output size: integer box downscale to fit `MAX_OUT_EDGE`, even edges.
+fn output_size(width: u32, height: u32) -> (u32, u32, u32) {
+    let edge = width.max(height).max(1);
+    let k = edge.div_ceil(MAX_OUT_EDGE).max(1);
+    ((width / k) & !1, (height / k) & !1, k)
+}
+
+/// Converts to BGRA with opaque alpha. Without `target` the frame is
+/// box-downscaled by an integer factor (`output_size`); with it, the frame is
+/// area-resampled to exactly that size, from any source size and in either
+/// direction, so the published size never changes within a session (a
+/// change would restart ffmpeg and drop the viewers). A square texture
+/// rendered with a 16:9 projection comes out as a 16:9 frame with square
+/// pixels.
+fn convert(
+    frame: &Frame,
+    target: Option<(u32, u32)>,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if frame.data.len() < w * h * 4 {
+        return Err("short frame".into());
+    }
+    if let Some((ow, oh)) = target {
+        if w < 2 || h < 2 || ow < 2 || oh < 2 {
+            return Err(format!("frame too small {w}x{h}"));
+        }
+        resample(frame, ow as usize, oh as usize, out);
+        return Ok((ow, oh));
+    }
+    let (ow, oh, k) = output_size(frame.width, frame.height);
+    if ow < 2 || oh < 2 {
+        return Err(format!("frame too small {w}x{h}"));
+    }
+    let (ow, oh, k) = (ow as usize, oh as usize, k as usize);
+    let (ri, bi) = channels(frame.layout);
+    out.clear();
+    out.resize(ow * oh * 4, 255);
+    let n = (k * k) as u32;
+    for y in 0..oh {
+        let dst_row = &mut out[y * ow * 4..(y + 1) * ow * 4];
+        for x in 0..ow {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for dy in 0..k {
+                let row = (y * k + dy) * w * 4;
+                for dx in 0..k {
+                    let p = row + (x * k + dx) * 4;
+                    r += frame.data[p + ri] as u32;
+                    g += frame.data[p + 1] as u32;
+                    b += frame.data[p + bi] as u32;
+                }
+            }
+            let d = &mut dst_row[x * 4..x * 4 + 4];
+            d[0] = (b / n) as u8;
+            d[1] = (g / n) as u8;
+            d[2] = (r / n) as u8;
+        }
+    }
+    Ok((ow as u32, oh as u32))
+}
+
+/// Byte offsets of red and blue in a source pixel.
+fn channels(layout: Layout) -> (usize, usize) {
+    match layout {
+        Layout::Rgba => (0, 2),
+        Layout::Bgra => (2, 0),
+    }
+}
+
+/// Fixed-point scale of one axis' weights.
+const W_ONE: u32 = 1 << 10;
+
+/// Per output index, the source span and its weights (sum `W_ONE`): the
+/// share of the output cell covered by each source cell (box / area filter).
+/// For upscaling a cell covers one or two source cells.
+fn axis_weights(src: usize, dst: usize) -> Vec<(usize, Vec<u32>)> {
+    let scale = src as f64 / dst as f64;
+    (0..dst)
+        .map(|i| {
+            let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
+            let first = (a.floor() as usize).min(src - 1);
+            let last = ((b.ceil() as usize).max(first + 1)).min(src);
+            let span = b - a;
+            let mut ws: Vec<u32> = (first..last)
+                .map(|s| {
+                    let cover = (b.min(s as f64 + 1.0) - a.max(s as f64)).max(0.0);
+                    (cover / span * W_ONE as f64).round() as u32
+                })
+                .collect();
+            // Make the weights sum exactly to W_ONE.
+            let sum: u32 = ws.iter().sum();
+            let big = (0..ws.len()).max_by_key(|&j| ws[j]).unwrap_or(0);
+            ws[big] = (ws[big] + W_ONE).saturating_sub(sum);
+            (first, ws)
+        })
+        .collect()
+}
+
+/// Separable area resample to `ow`x`oh` BGRA, alpha 255. Row by row: the
+/// vertical pass sums the source rows of one output row, then the horizontal
+/// pass reduces that row, so no full-frame temporary is needed.
+fn resample(frame: &Frame, ow: usize, oh: usize, out: &mut Vec<u8>) {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let (ri, bi) = channels(frame.layout);
+    let xs = axis_weights(w, ow);
+    let ys = axis_weights(h, oh);
+    out.clear();
+    out.resize(ow * oh * 4, 255);
+    let one = W_ONE * W_ONE;
+    // Per source column: r, g, b scaled by W_ONE.
+    let mut acc = vec![0u32; w * 3];
+    for (y, (first, ws)) in ys.iter().enumerate() {
+        acc.iter_mut().for_each(|a| *a = 0);
+        for (j, &wt) in ws.iter().enumerate() {
+            let row = &frame.data[(first + j) * w * 4..(first + j + 1) * w * 4];
+            for (a, p) in acc.chunks_exact_mut(3).zip(row.chunks_exact(4)) {
+                a[0] += p[ri] as u32 * wt;
+                a[1] += p[1] as u32 * wt;
+                a[2] += p[bi] as u32 * wt;
+            }
+        }
+        let dst = &mut out[y * ow * 4..(y + 1) * ow * 4];
+        for (d, (first, ws)) in dst.chunks_exact_mut(4).zip(&xs) {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for (j, &wt) in ws.iter().enumerate() {
+                let a = &acc[(first + j) * 3..(first + j) * 3 + 3];
+                r += a[0] * wt;
+                g += a[1] * wt;
+                b += a[2] * wt;
+            }
+            d[0] = ((b + one / 2) / one) as u8;
+            d[1] = ((g + one / 2) / one) as u8;
+            d[2] = ((r + one / 2) / one) as u8;
+        }
+    }
+}
+
+/// An explicit publish size: even edges within bounds (x264 needs even
+/// edges for yuv420p).
+fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
+    let ok = |e: u32| (MIN_OUT_EDGE..=MAX_PUBLISH_EDGE).contains(&e) && e.is_multiple_of(2);
+    if ok(w) && ok(h) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ERR_INVALID_SIZE even {MIN_OUT_EDGE}..{MAX_PUBLISH_EDGE}"
+        ))
     }
 }
 
