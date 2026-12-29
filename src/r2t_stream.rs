@@ -1337,6 +1337,252 @@ fn encoder_loop(sh: Arc<Shared>) {
     sh.kill_child();
 }
 
+// ------------------------------------------------------------------ capture
+
+#[cfg(windows)]
+pub(crate) mod capture {
+    use super::Frame;
+    use crate::klv::frame::FrameMeta;
+    use std::sync::Arc;
+    use crate::r2t::{classify_format, Layout, FRAME_NEVER, MAX_EDGE};
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+
+    struct Slot {
+        tex: ID3D11Texture2D,
+        /// Frame id and copy sequence of a copy not yet read back.
+        pending: Option<(u32, u64)>,
+        /// Metadata measured in the tick that made the pending copy.
+        meta: Option<Arc<FrameMeta>>,
+    }
+
+    /// Reusable staging state for one surface. Every method must run under
+    /// the engine graphics lock.
+    #[derive(Default)]
+    pub(crate) struct Capture {
+        key: Option<(u32, u32, i32, u32)>,
+        layout: Option<Layout>,
+        typed: i32,
+        slots: Vec<Slot>,
+        resolve: Option<ID3D11Texture2D>,
+        last_copied: Option<u32>,
+        seq: u64,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct TickOut {
+        pub frame: Option<Frame>,
+        pub copied: bool,
+        pub repeat: bool,
+        pub gpu_busy: bool,
+        pub dropped: u64,
+        pub size_changed: bool,
+        pub src: (u32, u32, i32, u32),
+    }
+
+    impl Capture {
+        /// One step: read back an earlier copy if ready, then copy `src` if
+        /// its frame id is new.
+        ///
+        /// # Safety
+        /// `src` must be a live texture and the caller must hold the engine
+        /// graphics lock (or own the device context exclusively).
+        #[cfg(test)]
+        pub(crate) unsafe fn tick(
+            &mut self,
+            src: &ID3D11Texture2D,
+            frame_id: u32,
+        ) -> Result<TickOut, String> {
+            self.tick_meta(src, frame_id, None)
+        }
+
+        /// As `tick`; `meta` is what the game measured in this tick and goes
+        /// with the copy made now, if one is made.
+        ///
+        /// # Safety
+        /// As `tick`.
+        pub(crate) unsafe fn tick_meta(
+            &mut self,
+            src: &ID3D11Texture2D,
+            frame_id: u32,
+            meta: Option<Arc<FrameMeta>>,
+        ) -> Result<TickOut, String> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut desc);
+            let format = desc.Format.0;
+            let samples = desc.SampleDesc.Count;
+            let (layout, typed) = classify_format(format).ok_or_else(|| {
+                format!(
+                    "unsupported format {format}({})",
+                    crate::r2t::format_name(format)
+                )
+            })?;
+            if desc.Width < 2 || desc.Height < 2 || desc.Width > MAX_EDGE || desc.Height > MAX_EDGE
+            {
+                return Err(format!("unsupported size {}x{}", desc.Width, desc.Height));
+            }
+            let device = src.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext: {e}"))?;
+            let key = (desc.Width, desc.Height, format, samples);
+            let mut out = TickOut {
+                src: key,
+                ..TickOut::default()
+            };
+
+            if self.key != Some(key) {
+                out.size_changed = self.key.is_some();
+                *self = Capture::default();
+                let mut base = desc;
+                base.MipLevels = 1;
+                base.ArraySize = 1;
+                base.MiscFlags = 0;
+                if samples > 1 {
+                    let mut rdesc = base;
+                    rdesc.SampleDesc = DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    };
+                    rdesc.Usage = D3D11_USAGE_DEFAULT;
+                    rdesc.BindFlags = 0;
+                    rdesc.CPUAccessFlags = 0;
+                    let mut resolve = None;
+                    device
+                        .CreateTexture2D(&rdesc, None, Some(&mut resolve))
+                        .map_err(|e| format!("create resolve: {e}"))?;
+                    self.resolve = resolve;
+                    base = rdesc;
+                }
+                let mut sdesc = base;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                for _ in 0..2 {
+                    let mut tex = None;
+                    device
+                        .CreateTexture2D(&sdesc, None, Some(&mut tex))
+                        .map_err(|e| format!("create staging: {e}"))?;
+                    let tex = tex.ok_or("create staging returned null")?;
+                    self.slots.push(Slot {
+                        tex,
+                        pending: None,
+                        meta: None,
+                    });
+                }
+                self.key = Some(key);
+                self.layout = Some(layout);
+                self.typed = typed;
+            }
+
+            out.frame = self.read_back(&ctx, &mut out)?;
+
+            if frame_id == FRAME_NEVER || self.last_copied == Some(frame_id) {
+                out.repeat = true;
+            } else {
+                let target = match self.slots.iter().position(|s| s.pending.is_none()) {
+                    Some(i) => i,
+                    None => {
+                        // Both copies still in flight: overwrite the oldest.
+                        out.dropped += 1;
+                        (0..self.slots.len())
+                            .min_by_key(|&i| self.slots[i].pending.map_or(0, |p| p.1))
+                            .unwrap_or(0)
+                    }
+                };
+                let slot = &mut self.slots[target];
+                match &self.resolve {
+                    Some(resolve) => {
+                        ctx.ResolveSubresource(resolve, 0, src, 0, DXGI_FORMAT(self.typed));
+                        ctx.CopySubresourceRegion(&slot.tex, 0, 0, 0, 0, resolve, 0, None);
+                    }
+                    None => ctx.CopySubresourceRegion(&slot.tex, 0, 0, 0, 0, src, 0, None),
+                }
+                slot.pending = Some((frame_id, self.seq));
+                slot.meta = meta;
+                self.seq += 1;
+                self.last_copied = Some(frame_id);
+                out.copied = true;
+            }
+            Ok(out)
+        }
+
+        /// Maps pending copies oldest first without waiting; keeps the newest.
+        unsafe fn read_back(
+            &mut self,
+            ctx: &ID3D11DeviceContext,
+            out: &mut TickOut,
+        ) -> Result<Option<Frame>, String> {
+            let Some((width, height, _, _)) = self.key else {
+                return Ok(None);
+            };
+            let layout = self.layout.unwrap_or(Layout::Bgra);
+            let mut order: Vec<usize> = (0..self.slots.len())
+                .filter(|&i| self.slots[i].pending.is_some())
+                .collect();
+            order.sort_by_key(|&i| self.slots[i].pending.map_or(0, |p| p.1));
+            let mut best = None;
+            for i in order {
+                let slot = &mut self.slots[i];
+                let Some((frame_id, _)) = slot.pending else {
+                    continue;
+                };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                match ctx.Map(
+                    &slot.tex,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                ) {
+                    Ok(()) => {
+                        let row = width as usize * 4;
+                        let pitch = mapped.RowPitch as usize;
+                        let data = if mapped.pData.is_null() || pitch < row {
+                            Err(format!("bad mapping pitch={pitch}"))
+                        } else {
+                            let mut data = Vec::with_capacity(row * height as usize);
+                            for y in 0..height as usize {
+                                let line = (mapped.pData as *const u8).add(y * pitch);
+                                data.extend_from_slice(std::slice::from_raw_parts(line, row));
+                            }
+                            Ok(data)
+                        };
+                        ctx.Unmap(&slot.tex, 0);
+                        slot.pending = None;
+                        let meta = slot.meta.take();
+                        let frame = Frame {
+                            width,
+                            height,
+                            layout,
+                            frame_id,
+                            data: data?,
+                            meta,
+                        };
+                        if best.replace(frame).is_some() {
+                            out.dropped += 1;
+                        }
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                        out.gpu_busy = true;
+                        break;
+                    }
+                    Err(e) => {
+                        slot.pending = None;
+                        return Err(format!("map: {e}"));
+                    }
+                }
+            }
+            Ok(best)
+        }
+    }
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
