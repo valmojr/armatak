@@ -3207,6 +3207,158 @@ mod tests {
             }
         }
 
+        /// With KLV a plain tick never copies: when due it answers `OK due`
+        /// and the tick with metadata does the copy.
+        #[test]
+        fn klv_session_copies_only_in_ticks_with_metadata() {
+            let (dev, ctx) = device();
+            let engine = WarpEngine::new(&dev, 64, 64);
+            engine.surface.fill(&ctx, 0.5);
+            let klv = KlvConfig {
+                srt_port: 8890,
+                map: crate::klv::frame::tests::altis(),
+                labels: Labels {
+                    callsign: "UAV-1".into(),
+                    platform: "AR-2 Darter".into(),
+                },
+            };
+            let mut s =
+                Session::start_sized("klvdue".into(), 15, Mode::Copy, String::new(), None, Some(klv)).unwrap();
+            let (mut due, mut copied) = (0, 0);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(700) {
+                engine.bump();
+                match s.tick_with(&engine).as_str() {
+                    "OK skip" => {}
+                    "OK due" => {
+                        due += 1;
+                        let reply = s.tick_with_meta(&engine, Some(crate::klv::frame::tests::sample()));
+                        assert!(reply.starts_with("OK") && reply != "OK skip" && reply != "OK due", "{reply}");
+                        copied += 1;
+                    }
+                    other => panic!("plain tick did work: {other}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let st = s.shared.render();
+            assert!((3..=13).contains(&due), "due {due}: {st}");
+            assert_eq!(status_field(&st, "ticks"), copied.to_string(), "{st}");
+            s.stop_with(&engine);
+        }
+
+        /// Two textures by name, each with its own frame ids; records every
+        /// lock and the name of every find.
+        struct TwoCameraEngine {
+            driver: Surface,
+            turret: Surface,
+            frame: std::sync::atomic::AtomicU32,
+            log: Arc<Mutex<Vec<(std::thread::ThreadId, &'static str)>>>,
+            found: Mutex<Vec<String>>,
+        }
+
+        impl Engine for TwoCameraEngine {
+            type Guard = WarpGuard;
+
+            unsafe fn acquire(&self) -> Result<WarpGuard, String> {
+                lock(&self.log).push((std::thread::current().id(), "lock"));
+                Ok(WarpGuard(Arc::clone(&self.log)))
+            }
+
+            unsafe fn find(
+                &self,
+                name: &std::ffi::CStr,
+            ) -> Result<Option<(ID3D11Texture2D, u32)>, String> {
+                let name = name.to_string_lossy().to_string();
+                lock(&self.found).push(name.clone());
+                let f = self.frame.load(Ordering::Relaxed);
+                Ok(match name.as_str() {
+                    "camdrv" => Some((self.driver.tex.clone(), 10_000 + f)),
+                    "camtur" => Some((self.turret.tex.clone(), 50_000 + f)),
+                    _ => None,
+                })
+            }
+        }
+
+        /// The per-frame protocol of the mod with two cameras and a mirror:
+        /// `poll` for all three, then one `capture_many` for the due ones.
+        /// Every capture frame takes the graphics lock once for both
+        /// cameras, each session copies its own texture with its own
+        /// metadata, and the mirror never reaches the engine.
+        #[test]
+        fn both_cameras_capture_under_one_lock() {
+            let (dev, ctx) = device();
+            let engine = TwoCameraEngine {
+                driver: Surface::new(&dev, 64, 64, 28, 1),
+                turret: Surface::new(&dev, 64, 64, 28, 1),
+                frame: std::sync::atomic::AtomicU32::new(1),
+                log: Arc::default(),
+                found: Mutex::new(Vec::new()),
+            };
+            engine.driver.fill(&ctx, 0.2);
+            engine.turret.fill(&ctx, 0.8);
+            let mut slots: Vec<(String, Session)> = vec![
+                ("drv".into(), Session::start("camdrv".into(), 15, Mode::Copy, String::new()).unwrap()),
+                ("tur".into(), Session::start("camtur".into(), 15, Mode::Copy, String::new()).unwrap()),
+                (
+                    "base".into(),
+                    Session::start_mirror("base".into(), 15, "rtsp://127.0.0.1:1/never".into(), (64, 36), None).unwrap(),
+                ),
+            ];
+            let (mut frames, mut captures) = (0, 0);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(900) {
+                engine.frame.fetch_add(1, Ordering::Relaxed);
+                frames += 1;
+                let mut due = Vec::new();
+                for (key, s) in slots.iter_mut() {
+                    match s.poll() {
+                        Poll::Due => due.push(key.clone()),
+                        Poll::Mirror => assert_eq!(key, "base"),
+                        Poll::Skip => {}
+                        Poll::WrongThread => panic!("wrong thread"),
+                    }
+                }
+                if !due.is_empty() {
+                    captures += 1;
+                    let mut meta = crate::klv::frame::tests::sample();
+                    let entries = due
+                        .iter()
+                        .map(|k| {
+                            meta.fov = if k == "drv" { 0.75 } else { 0.1 };
+                            (k.clone(), Some(meta.clone()))
+                        })
+                        .collect();
+                    for (key, reply) in capture_many(&mut slots, entries, &engine) {
+                        assert_eq!(reply, "OK", "{key}");
+                    }
+                    // A second capture in the same frame is not due.
+                    let again = capture_many(&mut slots, vec![("drv".into(), None)], &engine);
+                    assert_eq!(again[0].1, "OK skip");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let locks = lock(&engine.log).iter().filter(|(_, op)| *op == "lock").count();
+            assert_eq!(locks, captures, "one lock per capture frame");
+            let found = lock(&engine.found).clone();
+            assert!(found.iter().all(|n| n == "camdrv" || n == "camtur"), "{found:?}");
+            let drv = slots[0].1.shared.render();
+            let tur = slots[1].1.shared.render();
+            let base = slots[2].1.shared.render();
+            assert!((10..=16).contains(&captures), "{captures} capture frames: {drv}");
+            assert_eq!(status_field(&drv, "ticks"), captures.to_string(), "{drv}");
+            assert_eq!(status_field(&tur, "ticks"), captures.to_string(), "{tur}");
+            let last = |st: &str| status_field(st, "last_frame").parse::<u32>().unwrap();
+            assert!((10_000..50_000).contains(&last(&drv)), "{drv}");
+            assert!(last(&tur) >= 50_000, "{tur}");
+            assert_eq!(status_field(&base, "ticks"), frames.to_string(), "{base}");
+            assert_eq!(status_field(&base, "read"), "0", "{base}");
+            let me = std::thread::current().id();
+            assert!(lock(&engine.log).iter().all(|(t, _)| *t == me));
+            for (_, s) in slots {
+                s.stop_with(&engine);
+            }
+        }
+
         /// Game-thread cost of a capture tick by texture size, on WARP (a CPU
         /// rasteriser, so only an indication of the mapped-copy part):
         /// `cargo test --release --lib warp_capture_cost -- --ignored --nocapture`.
