@@ -44,6 +44,10 @@ fn peer_ipv4(peer: &str) -> Option<std::net::Ipv4Addr> {
 /// `uas:lan_ip [peer]`: `OK <ipv4>` of this machine as seen from the LAN.
 /// Prefers the route to `peer` (the EUD address), then the default route.
 pub fn lan_ip(peer: String) -> String {
+    crate::uas::guarded("lan_ip", || lan_ip_inner(peer))
+}
+
+fn lan_ip_inner(peer: String) -> String {
     let routed = peer_ipv4(&peer)
         .filter(|p| !p.is_loopback() && !p.is_unspecified())
         .and_then(route_ipv4)

@@ -112,6 +112,10 @@ struct Observation {
 }
 
 pub fn start_observation(bind: String, peer: String) -> &'static str {
+    super::guarded("start_observation", || start_observation_inner(bind, peer))
+}
+
+fn start_observation_inner(bind: String, peer: String) -> &'static str {
     let (Ok(bind), Ok(peer)) = (bind.parse::<SocketAddr>(), peer.parse::<SocketAddr>()) else {
         return "INVALID_ADDRESS";
     };
@@ -144,11 +148,19 @@ pub fn start_observation(bind: String, peer: String) -> &'static str {
 }
 
 pub fn stop_observation() -> &'static str {
+    super::guarded("stop_observation", stop_observation_inner)
+}
+
+fn stop_observation_inner() -> &'static str {
     OBSERVATION.lock().unwrap().take();
     "OK"
 }
 
 pub fn send_observation(sample: ObservationSample) -> &'static str {
+    super::guarded("send_observation", || send_observation_inner(sample))
+}
+
+fn send_observation_inner(sample: ObservationSample) -> &'static str {
     let mut state = OBSERVATION.lock().unwrap();
     let Some(session) = state.as_mut() else {
         return "NOT_STARTED";

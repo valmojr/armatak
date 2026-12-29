@@ -35,6 +35,10 @@ fn sending_socket(ctx: &Context, error_prefix: &str) -> Result<UdpSocket, &'stat
 }
 
 pub fn send_uas_telemetry(ctx: Context, payload: UasTelemetryPayload) -> &'static str {
+    super::guarded("send_uas_telemetry", || send_uas_telemetry_inner(ctx, payload))
+}
+
+fn send_uas_telemetry_inner(ctx: Context, payload: UasTelemetryPayload) -> &'static str {
     info!(
         "MAVLink mock send requested to {} sysid={} compid={} lat={} lon={} alt_msl={} rel_alt={} heading={} speed={} flying={}",
         payload.address,
@@ -86,6 +90,10 @@ pub fn send_uas_telemetry(ctx: Context, payload: UasTelemetryPayload) -> &'stati
 }
 
 pub fn send_uas_system(ctx: Context, payload: UasSystemPayload) -> &'static str {
+    super::guarded("send_uas_system", || send_uas_system_inner(ctx, payload))
+}
+
+fn send_uas_system_inner(ctx: Context, payload: UasSystemPayload) -> &'static str {
     let mavlink_identity = stable_mavlink_identity(&payload.callsign, &payload.entity_uuid);
     let system_id = stable_system_id(&mavlink_identity);
     record_system(system_id, &mavlink_identity, &payload);
