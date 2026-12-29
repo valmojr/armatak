@@ -39,6 +39,19 @@ fn centidegrees(deg: f32) -> u16 {
     ((normalize_heading_deg(deg) * 100.0).round() as u32 % 36000) as u16
 }
 
+/// Ground velocity north, east, down (m/s): the measured vector when the
+/// script sends it, else the scalar speed along the heading.
+fn velocity_ned(payload: &UasTelemetryPayload) -> [f32; 3] {
+    payload.velocity_ned.unwrap_or_else(|| {
+        let (s, c) = payload.heading_deg.to_radians().sin_cos();
+        [payload.groundspeed_mps * c, payload.groundspeed_mps * s, 0.0]
+    })
+}
+
+fn cm_per_s(v: f32) -> i16 {
+    (v * 100.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
 pub(crate) fn heartbeat_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let mut msg = Vec::with_capacity(9);
     let custom_mode = if payload.flying { 5u32 } else { 0u32 };
@@ -125,10 +138,9 @@ pub(crate) fn gps_raw_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
 }
 
 pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let vx =
-        (payload.groundspeed_mps * payload.heading_deg.to_radians().sin() * 100.0).round() as i16;
-    let vy =
-        (payload.groundspeed_mps * payload.heading_deg.to_radians().cos() * 100.0).round() as i16;
+    // vx positive north, vy positive east, vz positive down.
+    let [north, east, down] = velocity_ned(payload);
+    let (vx, vy, vz) = (cm_per_s(north), cm_per_s(east), cm_per_s(down));
     let heading = centidegrees(payload.heading_deg);
 
     let mut msg = Vec::with_capacity(28);
@@ -139,7 +151,7 @@ pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u
     msg.extend_from_slice(&((payload.rel_alt_m * 1000.0).round() as i32).to_le_bytes());
     msg.extend_from_slice(&vx.to_le_bytes());
     msg.extend_from_slice(&vy.to_le_bytes());
-    msg.extend_from_slice(&0i16.to_le_bytes());
+    msg.extend_from_slice(&vz.to_le_bytes());
     msg.extend_from_slice(&heading.to_le_bytes());
     build_v1_packet(payload.system_id, payload.component_id, 33, &msg, 104)
 }
