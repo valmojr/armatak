@@ -1153,6 +1153,190 @@ fn forward_to_mirrors(sh: &Shared, size: (u32, u32), out: &[u8], frame: &Frame) 
     }
 }
 
+fn encoder_loop(sh: Arc<Shared>) {
+    let t = sh.timings;
+    let target = rtsp_target(&sh.url);
+    let target_text = target
+        .as_ref()
+        .map_or("unknown".into(), |(h, p)| format!("{h}:{p}"));
+    let mut out = Vec::new();
+    let mut link: Option<Link> = None;
+    let mut backoff = t.backoff_base;
+    let mut retry_at: Option<Instant> = None;
+    // Copy of the last frame handed to ffmpeg, for keepalive re-sends.
+    let mut last_out: Vec<u8> = Vec::new();
+    // Its metadata: a re-sent frame keeps the time of the frame it shows.
+    let mut last_meta: Option<Arc<FrameMeta>> = None;
+    let fail = |s: &mut Status, link_state: &'static str, msg: String, wait: Duration| {
+        s.link = link_state;
+        s.error(format!("{msg}; retry in {:.1} s", wait.as_secs_f64()));
+    };
+    while !sh.stopping() {
+        let frame = sh.mailbox.take(Duration::from_millis(100));
+        let now = Instant::now();
+
+        if let Some(l) = &link {
+            if let Some(problem) = link_problem(&sh, l, now) {
+                link = None;
+                sh.kill_child();
+                let mut s = lock(&sh.status);
+                s.ffmpeg = "stopped";
+                fail(&mut s, "backoff", problem, backoff);
+                retry_at = Some(now + backoff);
+                backoff = (backoff * 2).min(t.backoff_max);
+            } else if lock(&sh.status)
+                .last_delivery
+                .is_some_and(|d| d >= l.started && now.duration_since(d) < t.delivery_recent)
+            {
+                backoff = t.backoff_base;
+                lock(&sh.status).link = "delivering";
+            }
+        }
+
+        let Some(frame) = frame else {
+            // Ticks absent: in publish mode the last frame keeps going out for
+            // `pause_hold` (a paused game must not drop the viewers); after
+            // that, or in other modes, ffmpeg is stopped and restarts when
+            // frames arrive again.
+            let stalled = {
+                let s = lock(&sh.status);
+                sh.expired(&s, now)
+            };
+            if stalled && link.is_some() {
+                link = None;
+                sh.kill_child();
+                let mut s = lock(&sh.status);
+                s.ffmpeg = "stopped_no_ticks";
+                s.link = "idle";
+                s.error(format!(
+                    "no uas:r2t_tick for over {} ms; ffmpeg stopped",
+                    (sh.stall()
+                        + if sh.mode == Mode::Publish {
+                            t.pause_hold
+                        } else {
+                            Duration::ZERO
+                        })
+                    .as_millis()
+                ));
+            }
+            // The texture stopped renewing or ticks are paused: re-send the last
+            // frame at 1 / keepalive so the server does not drop the session.
+            if !stalled && !last_out.is_empty() {
+                if let Some(l) = link.as_mut() {
+                    if now.duration_since(l.last_handoff) >= t.keepalive
+                        && l.tx.try_send((last_out.clone(), last_meta.clone())).is_ok()
+                    {
+                        l.last_handoff = now;
+                        lock(&sh.status).keepalive += 1;
+                    }
+                }
+            }
+            continue;
+        };
+        let converted = if sh.mirror && sh.out_size == Some((frame.width, frame.height)) {
+            // Already converted by the session it follows.
+            out.clear();
+            out.extend_from_slice(&frame.data);
+            Ok((frame.width, frame.height))
+        } else {
+            convert(&frame, sh.out_size, &mut out)
+        };
+        let size = match converted {
+            Ok(size) => {
+                lock(&sh.status).converted_src = Some((frame.width, frame.height));
+                size
+            }
+            Err(e) => {
+                lock(&sh.status).error(format!("convert: {e}"));
+                continue;
+            }
+        };
+        forward_to_mirrors(&sh, size, &out, &frame);
+        if link.as_ref().is_some_and(|l| l.size != size) {
+            log::info!("uas:r2t output size changed, restarting ffmpeg");
+            link = None;
+            sh.kill_child();
+        }
+        if link.is_none() {
+            last_out.clear();
+            if retry_at.is_some_and(|r| now < r) {
+                lock(&sh.status).dropped += 1;
+                continue;
+            }
+            // KLV first: MPEG-TS with KLV over SRT to the RTSP URL's host
+            // and path. Without it, video only, published over RTSP.
+            let mut srt = None;
+            if let Some(cfg) = &sh.klv {
+                let connected = match publish::srt_target(&sh.url, cfg.srt_port) {
+                    Some((host, port, sid)) => publish::connect(&host, port, &sid, t.probe)
+                        .map_err(|e| format!("SRT with KLV unavailable at {host}:{port}: {e}")),
+                    None => Err("SRT with KLV unavailable: no path in the URL".into()),
+                };
+                let mut s = lock(&sh.status);
+                match connected {
+                    Ok(c) => {
+                        srt = Some(c);
+                        s.klv = "srt";
+                    }
+                    Err(e) => {
+                        s.klv = "rtsp_fallback";
+                        s.error(format!("{e}; publishing video only over RTSP"));
+                    }
+                }
+            }
+            let probed = match (&srt, &target) {
+                (Some(_), _) => Ok(()),
+                (None, Some((host, port))) => probe_tcp(host, *port, t.probe),
+                (None, None) => Err("no host in URL".into()),
+            };
+            if let Err(e) = probed {
+                let mut s = lock(&sh.status);
+                s.dropped += 1;
+                fail(
+                    &mut s,
+                    "unreachable",
+                    format!("RTSP server unreachable at {target_text}: {e}"),
+                    backoff,
+                );
+                retry_at = Some(Instant::now() + backoff);
+                backoff = (backoff * 2).min(t.backoff_max);
+                continue;
+            }
+            match spawn_ffmpeg(&sh, size.0, size.1, srt) {
+                Ok(l) => link = Some(l),
+                Err(e) => {
+                    let mut s = lock(&sh.status);
+                    s.ffmpeg = "spawn_failed";
+                    s.dropped += 1;
+                    fail(&mut s, "backoff", e, backoff);
+                    retry_at = Some(Instant::now() + backoff);
+                    backoff = (backoff * 2).min(t.backoff_max);
+                    continue;
+                }
+            }
+        }
+        let Some(l) = link.as_mut() else {
+            continue;
+        };
+        last_out.clone_from(&out);
+        last_meta.clone_from(&frame.meta);
+        match l.tx.try_send((std::mem::take(&mut out), frame.meta.clone())) {
+            Ok(()) => {
+                l.last_handoff = now;
+                lock(&sh.status).last_frame = Some(frame.frame_id);
+            }
+            Err(mpsc::TrySendError::Full((buf, _)))
+            | Err(mpsc::TrySendError::Disconnected((buf, _))) => {
+                // Writer busy (or gone; link_problem handles that next pass).
+                out = buf;
+                lock(&sh.status).dropped += 1;
+            }
+        }
+    }
+    drop(link);
+    sh.kill_child();
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
