@@ -321,6 +321,216 @@ fn draw_frame(n: u64, utc_us: u64, heading_deg: f64) -> Vec<u8> {
     frame
 }
 
+// ---------------------------------------------------------------------------
+// The experiment run
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Outputs {
+    /// SRT listener and stream id, e.g. MediaMTX and `publish:klvtest`.
+    pub srt: Option<(SocketAddr, String)>,
+    /// MPEG-TS over UDP to a server (a MediaMTX `udp+mpegts` source).
+    pub udp_server: Option<SocketAddr>,
+    /// MPEG-TS over UDP straight to an end-user device.
+    pub eud: Option<SocketAddr>,
+    /// A copy of the TS on disk.
+    pub record: Option<PathBuf>,
+    /// One CSV line of expected values per frame.
+    pub expect_csv: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RunReport {
+    pub frames: u64,
+    pub keyframes: u64,
+    pub datagrams: u64,
+    pub max_datagram: usize,
+    pub late_frames: u64,
+    pub max_encode_ms: f64,
+    pub srt_sent: u64,
+    pub srt_retransmitted: u64,
+}
+
+struct Captured {
+    at: Instant,
+    utc_us: u64,
+    meta: UasMetadata,
+}
+
+fn ffmpeg_program() -> String {
+    std::env::var("ARMATAK_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
+pub(crate) fn run(orbit: &Orbit, seconds: f64, outputs: &Outputs) -> io::Result<RunReport> {
+    let mut child = Command::new(ffmpeg_program())
+        .args([
+            "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+            "-video_size", "1024x576", "-framerate", "15", "-i", "pipe:0", "-an", "-c:v",
+            "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+            "-bf", "0", "-g", "30", "-flush_packets", "1", "-f", "flv", "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+
+    let captured: Arc<Mutex<HashMap<u64, Captured>>> = Arc::default();
+    let start = Instant::now();
+    let total = (seconds * FPS as f64).round() as u64;
+    let writer = {
+        let captured = captured.clone();
+        let orbit = orbit.clone();
+        std::thread::spawn(move || -> io::Result<()> {
+            for n in 0..total {
+                let due = start + Duration::from_micros(n * 1_000_000 / FPS);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                let at = Instant::now();
+                let utc_us = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(0);
+                let sample = orbit.sample(at.duration_since(start).as_secs_f64());
+                let mut meta = sample.meta;
+                meta.timestamp_us = utc_us;
+                let frame = draw_frame(n, utc_us, meta.platform_heading_deg.unwrap_or(0.0));
+                captured.lock().unwrap().insert(n, Captured { at, utc_us, meta });
+                stdin.write_all(&frame)?;
+            }
+            Ok(())
+        })
+    };
+
+    let mut srt = match &outputs.srt {
+        Some((addr, sid)) => Some(SrtCaller::connect(*addr, sid, 120, Duration::from_secs(5))?),
+        None => None,
+    };
+    let udp = UdpSocket::bind("0.0.0.0:0")?;
+    let mut record = outputs.record.as_ref().map(File::create).transpose()?;
+    let mut expect = outputs.expect_csv.as_ref().map(File::create).transpose()?;
+    if let Some(f) = expect.as_mut() {
+        writeln!(f, "{}", CSV_HEADER)?;
+    }
+
+    let mut reader = BufReader::new(stdout);
+    let mut flv = FlvReader::default();
+    let mut muxer = TsMuxer::new();
+    let mut report = RunReport::default();
+    let mut ts = Vec::with_capacity(64 * 1024);
+    while let Some(frame) = flv.next_frame(&mut reader)? {
+        let n = (u64::from(frame.timestamp_ms) * FPS + 500) / 1000;
+        let Some(cap) = captured.lock().unwrap().remove(&n) else {
+            continue;
+        };
+        let now = Instant::now();
+        report.max_encode_ms = report
+            .max_encode_ms
+            .max(now.duration_since(cap.at).as_secs_f64() * 1000.0);
+        let pts = CLOCK_BASE_90K
+            + (cap.at.duration_since(start).as_micros() as u64 * 9 / 100)
+            + PTS_DELAY_90K;
+        let pcr = CLOCK_BASE_90K * 300 + now.duration_since(start).as_micros() as u64 * 27;
+        if pcr / 300 > pts {
+            report.late_frames += 1;
+        }
+        let klv = st0601::encode(&cap.meta);
+        ts.clear();
+        muxer.mux(
+            &TsFrame {
+                access_unit: &frame.annex_b,
+                keyframe: frame.keyframe,
+                pts_90k: pts,
+                pcr_27m: pcr,
+                klv: Some(&klv),
+            },
+            &mut ts,
+        );
+        for d in datagrams(&ts) {
+            if let Some(s) = srt.as_mut() {
+                s.send(d)?;
+            }
+            if let Some(a) = outputs.udp_server {
+                udp.send_to(d, a)?;
+            }
+            if let Some(a) = outputs.eud {
+                udp.send_to(d, a)?;
+            }
+            if let Some(f) = record.as_mut() {
+                f.write_all(d)?;
+            }
+            report.datagrams += 1;
+            report.max_datagram = report.max_datagram.max(d.len());
+        }
+        if let Some(f) = expect.as_mut() {
+            writeln!(f, "{}", csv_line(n, pts, cap.utc_us, &cap.meta))?;
+        }
+        report.frames += 1;
+        report.keyframes += u64::from(frame.keyframe);
+    }
+    writer.join().expect("writer thread")?;
+    let _ = child.wait();
+    if let Some(s) = srt {
+        let stats = s.stats();
+        report.srt_sent = stats.sent;
+        report.srt_retransmitted = stats.retransmitted;
+        s.close();
+    }
+    Ok(report)
+}
+
+pub(crate) const CSV_HEADER: &str = "frame,pts,timestamp_us,heading,pitch,roll,sensor_lat,sensor_lon,sensor_alt,hfov,vfov,rel_az,rel_el,rel_roll,slant,width,fc_lat,fc_lon,fc_elev,c1_lat,c1_lon,c2_lat,c2_lon,c3_lat,c3_lon,c4_lat,c4_lon,speed";
+
+pub(crate) fn csv_line(n: u64, pts: u64, utc_us: u64, m: &UasMetadata) -> String {
+    let o = |v: Option<f64>| v.map(|v| format!("{v:.9}")).unwrap_or_default();
+    let s = m.sensor_position.unwrap();
+    let c = m.frame_center.unwrap();
+    let k = m.corners.unwrap();
+    let mut parts = vec![
+        n.to_string(),
+        pts.to_string(),
+        utc_us.to_string(),
+        o(m.platform_heading_deg),
+        o(m.platform_pitch_deg),
+        o(m.platform_roll_deg),
+        format!("{:.9}", s.lat_deg),
+        format!("{:.9}", s.lon_deg),
+        o(m.sensor_alt_msl_m),
+        o(m.sensor_hfov_deg),
+        o(m.sensor_vfov_deg),
+        o(m.sensor_rel_azimuth_deg),
+        o(m.sensor_rel_elevation_deg),
+        o(m.sensor_rel_roll_deg),
+        o(m.slant_range_m),
+        o(m.target_width_m),
+        format!("{:.9}", c.lat_deg),
+        format!("{:.9}", c.lon_deg),
+        o(m.frame_center_elevation_msl_m),
+    ];
+    for p in k {
+        parts.push(format!("{:.9}", p.lat_deg));
+        parts.push(format!("{:.9}", p.lon_deg));
+    }
+    parts.push(o(m.platform_ground_speed_mps));
+    parts.join(",")
+}
+
+fn resolve(var: &str) -> Option<SocketAddr> {
+    let v = std::env::var(var).ok().filter(|v| !v.trim().is_empty())?;
+    Some(
+        v.to_socket_addrs()
+            .unwrap_or_else(|e| panic!("{var}={v}: {e}"))
+            .next()
+            .unwrap_or_else(|| panic!("{var}={v}: no address")),
+    )
+}
+
+fn env_f64(var: &str) -> Option<f64> {
+    std::env::var(var).ok().map(|v| v.trim().parse().unwrap_or_else(|_| panic!("{var}")))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -382,10 +592,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn flv_reader_builds_annex_b() {
+        let mut flv = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        let tag = |kind: u8, ts: u32, data: &[u8], flv: &mut Vec<u8>| {
+            flv.push(kind);
+            flv.extend_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+            flv.extend_from_slice(&ts.to_be_bytes()[1..]);
+            flv.push((ts >> 24) as u8);
+            flv.extend_from_slice(&[0, 0, 0]);
+            flv.extend_from_slice(data);
+            flv.extend_from_slice(&(data.len() as u32 + 11).to_be_bytes());
+        };
+        tag(18, 0, b"meta", &mut flv);
+        let config = [0x17, 0, 0, 0, 0, 1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0xAA, 1, 0, 2, 0x68, 0xBB];
+        tag(9, 0, &config, &mut flv);
+        let key = [0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 1, 2];
+        tag(9, 0, &key, &mut flv);
+        let inter = [0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 9];
+        tag(9, 67, &inter, &mut flv);
+        let mut r = &flv[..];
+        let mut reader = FlvReader::default();
+        let f = reader.next_frame(&mut r).unwrap().unwrap();
+        assert!(f.keyframe);
+        assert_eq!(
+            f.annex_b,
+            [0, 0, 0, 1, 9, 0xF0, 0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB, 0, 0, 0, 1, 0x65, 1, 2]
+        );
+        let f = reader.next_frame(&mut r).unwrap().unwrap();
+        assert!(!f.keyframe);
+        assert_eq!(f.timestamp_ms, 67);
+        assert_eq!(f.annex_b, [0, 0, 0, 1, 9, 0xF0, 0, 0, 0, 1, 0x41, 9]);
+        assert!(reader.next_frame(&mut r).unwrap().is_none());
+    }
+
+    #[test]
     fn clock_text_format() {
         assert_eq!(utc_clock(3_723_456_789), "01:02:03.456");
         let frame = draw_frame(12, 3_723_456_789, 45.0);
         assert_eq!(frame.len(), WIDTH * HEIGHT * 3 / 2);
+    }
+
+    fn orbit_from_env() -> Orbit {
+        let mut orbit = Orbit::default();
+        if let Ok(t) = std::env::var("ARMATAK_KLV_TARGET") {
+            let v: Vec<f64> = t
+                .split(',')
+                .map(|p| p.trim().parse().expect("ARMATAK_KLV_TARGET=lat,lon,ground_msl"))
+                .collect();
+            assert_eq!(v.len(), 3, "ARMATAK_KLV_TARGET=lat,lon,ground_msl");
+            orbit.target_lat_deg = v[0];
+            orbit.target_lon_deg = v[1];
+            orbit.ground_msl_m = v[2];
+        }
+        if let Some(v) = env_f64("ARMATAK_KLV_RADIUS") {
+            orbit.radius_m = v;
+        }
+        if let Some(v) = env_f64("ARMATAK_KLV_HEIGHT") {
+            orbit.height_agl_m = v;
+        }
+        orbit
+    }
+
+    /// The experiment tool. Outputs, all optional and all fed at once:
+    /// - `ARMATAK_KLV_SRT=host:port` with `ARMATAK_KLV_PATH=<path>`: SRT publish
+    ///   with stream id `publish:<path>` (MediaMTX's SRT listener);
+    /// - `ARMATAK_KLV_UDP=host:port`: MPEG-TS over UDP to a server;
+    /// - `ARMATAK_KLV_EUD=ip:port`: MPEG-TS over UDP straight to a device;
+    /// - `ARMATAK_KLV_RECORD=file.ts`, `ARMATAK_KLV_EXPECT=file.csv`.
+    ///
+    /// Geometry: `ARMATAK_KLV_TARGET=lat,lon,ground_msl`, `ARMATAK_KLV_RADIUS`,
+    /// `ARMATAK_KLV_HEIGHT`; duration `ARMATAK_KLV_SECONDS` (default 60).
+    #[test]
+    #[ignore]
+    fn klv_experiment() {
+        let srt = resolve("ARMATAK_KLV_SRT").map(|a| {
+            let path = std::env::var("ARMATAK_KLV_PATH").unwrap_or_else(|_| "klvtest".into());
+            (a, format!("publish:{path}"))
+        });
+        let outputs = Outputs {
+            srt,
+            udp_server: resolve("ARMATAK_KLV_UDP"),
+            eud: resolve("ARMATAK_KLV_EUD"),
+            record: std::env::var("ARMATAK_KLV_RECORD").ok().map(PathBuf::from),
+            expect_csv: std::env::var("ARMATAK_KLV_EXPECT").ok().map(PathBuf::from),
+        };
+        let seconds = env_f64("ARMATAK_KLV_SECONDS").unwrap_or(60.0);
+        let orbit = orbit_from_env();
+        println!("orbit {orbit:?}, {seconds} s, outputs {outputs:?}");
+        let report = run(&orbit, seconds, &outputs).expect("experiment run");
+        println!("{report:?}");
+        assert!(report.frames > 0);
+        assert!(report.max_datagram <= 1128);
     }
 
 }
