@@ -3256,6 +3256,172 @@ mod tests {
             let bad = Surface::new(&dev, 16, 16, 10, 1);
             assert!(unsafe { cap.tick(&bad.tex, 3) }.is_err());
         }
+
+        /// Test engine on a WARP surface. Records the thread of every lock,
+        /// find and release, so tests can prove who touched the engine.
+        pub(super) struct WarpEngine {
+            pub surface: Surface,
+            pub frame: std::sync::atomic::AtomicU32,
+            pub present: AtomicBool,
+            pub log: Arc<Mutex<Vec<(std::thread::ThreadId, &'static str)>>>,
+        }
+
+        pub(super) struct WarpGuard(Arc<Mutex<Vec<(std::thread::ThreadId, &'static str)>>>);
+
+        impl Drop for WarpGuard {
+            fn drop(&mut self) {
+                lock(&self.0).push((std::thread::current().id(), "release"));
+            }
+        }
+
+        impl WarpEngine {
+            pub fn new(dev: &ID3D11Device, w: u32, h: u32) -> Self {
+                WarpEngine {
+                    surface: Surface::new(dev, w, h, 28, 1),
+                    frame: std::sync::atomic::AtomicU32::new(1),
+                    present: AtomicBool::new(true),
+                    log: Arc::default(),
+                }
+            }
+
+            pub fn bump(&self) {
+                self.frame.fetch_add(1, Ordering::Relaxed);
+            }
+
+            /// Panics unless every engine call came from `owner`.
+            pub fn assert_only(&self, owner: std::thread::ThreadId) -> usize {
+                let log = lock(&self.log);
+                assert!(
+                    log.iter().all(|(t, _)| *t == owner),
+                    "foreign engine call: {log:?}"
+                );
+                log.len()
+            }
+        }
+
+        impl Engine for WarpEngine {
+            type Guard = WarpGuard;
+
+            unsafe fn acquire(&self) -> Result<WarpGuard, String> {
+                lock(&self.log).push((std::thread::current().id(), "lock"));
+                Ok(WarpGuard(Arc::clone(&self.log)))
+            }
+
+            unsafe fn find(
+                &self,
+                _name: &std::ffi::CStr,
+            ) -> Result<Option<(ID3D11Texture2D, u32)>, String> {
+                lock(&self.log).push((std::thread::current().id(), "find"));
+                Ok(self
+                    .present
+                    .load(Ordering::Relaxed)
+                    .then(|| (self.surface.tex.clone(), self.frame.load(Ordering::Relaxed))))
+            }
+        }
+
+        /// Fails the test if any call reaches it.
+        struct ForbiddenEngine;
+
+        impl Engine for ForbiddenEngine {
+            type Guard = ();
+
+            unsafe fn acquire(&self) -> Result<(), String> {
+                panic!("engine locked off the owner thread");
+            }
+
+            unsafe fn find(
+                &self,
+                _name: &std::ffi::CStr,
+            ) -> Result<Option<(ID3D11Texture2D, u32)>, String> {
+                panic!("engine enumerated off the owner thread");
+            }
+        }
+
+        fn status_field<'a>(status: &'a str, key: &str) -> &'a str {
+            status
+                .split(' ')
+                .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+                .unwrap_or("")
+        }
+
+        /// Calls tick like a per-frame handler at ~200 Hz for `secs`.
+        fn tick_for(session: &mut Session, engine: &WarpEngine, secs: f64) {
+            let start = Instant::now();
+            while start.elapsed().as_secs_f64() < secs {
+                engine.bump();
+                let reply = session.tick_with(engine);
+                assert!(reply.starts_with("OK"), "{reply}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn only_the_ticking_thread_touches_the_engine() {
+            let (dev, ctx) = device();
+            let engine = WarpEngine::new(&dev, 64, 64);
+            engine.surface.fill(&ctx, 0.5);
+            let me = std::thread::current().id();
+
+            // Lock mode: lock and release only, no enumeration.
+            let mut s = Session::start("diag".into(), 30, Mode::Lock, String::new()).unwrap();
+            tick_for(&mut s, &engine, 0.3);
+            assert!(lock(&engine.log).iter().all(|(_, op)| *op != "find"));
+            s.stop_with(&engine);
+
+            // Enum mode: lock, find, release; nothing captured.
+            let mut s = Session::start("diag".into(), 30, Mode::Enum, String::new()).unwrap();
+            tick_for(&mut s, &engine, 0.3);
+            let st = s.shared.render();
+            assert_eq!(status_field(&st, "read"), "0", "{st}");
+            s.stop_with(&engine);
+
+            // Copy mode with a short stall threshold.
+            let mut s = Session::start("diag".into(), 30, Mode::Copy, String::new()).unwrap();
+            s.shared.stall_ms.store(200, Ordering::Relaxed);
+            tick_for(&mut s, &engine, 1.0);
+            let st = s.shared.render();
+            let ticks: u64 = status_field(&st, "ticks").parse().unwrap();
+            let skipped: u64 = status_field(&st, "skipped").parse().unwrap();
+            let read: u64 = status_field(&st, "read").parse().unwrap();
+            assert!((20..=40).contains(&ticks), "rate limit: {st}");
+            assert!(skipped > ticks, "{st}");
+            assert!(read > 10, "{st}");
+            assert_eq!(status_field(&st, "state"), "running", "{st}");
+
+            // Another thread is refused before any engine call.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| assert_eq!(s.tick_with(&ForbiddenEngine), "ERR_WRONG_THREAD"))
+                    .join()
+                    .unwrap();
+            });
+            assert_eq!(status_field(&s.shared.render(), "foreign"), "1");
+
+            // No ticks: nothing touches the engine and the status says so.
+            let calls = engine.assert_only(me);
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(engine.assert_only(me), calls);
+            let st = s.shared.render();
+            assert_eq!(status_field(&st, "state"), "stalled_no_ticks", "{st}");
+
+            // The texture vanishing is reported, not fatal.
+            engine.present.store(false, Ordering::Relaxed);
+            tick_for(&mut s, &engine, 0.2);
+            let st = s.shared.render();
+            assert_eq!(status_field(&st, "state"), "waiting_texture", "{st}");
+            engine.present.store(true, Ordering::Relaxed);
+
+            // Stop releases the staging textures under the lock, on this thread.
+            let before = lock(&engine.log).len();
+            let st = s.stop_with(&engine);
+            assert_eq!(status_field(&st, "state"), "stopped", "{st}");
+            let log = lock(&engine.log);
+            let ops: Vec<&str> = log[before..].iter().map(|(_, op)| *op).collect();
+            assert_eq!(ops, ["lock", "release"]);
+            drop(log);
+            engine.assert_only(me);
+        }
+
     }
 }
 
