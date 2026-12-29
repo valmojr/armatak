@@ -56,6 +56,226 @@ pub(crate) mod tag {
     pub const PLATFORM_ROLL_FULL: u8 = 91;
 }
 
+/// A latitude and longitude in degrees, WGS84.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LatLon {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
+
+/// The values of one ST 0601 packet. `None` leaves the tag out.
+///
+/// Angles are degrees, distances metres, speeds metres per second, and
+/// altitudes metres above mean sea level.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UasMetadata {
+    /// Tag 2: microseconds since 1970-01-01 UTC, the capture instant.
+    pub timestamp_us: u64,
+    /// Tag 3.
+    pub mission_id: Option<String>,
+    /// Tag 4. ATAK titles its sensor and SPI markers with it.
+    pub platform_tail_number: Option<String>,
+    /// Tag 5: true heading of the platform, 0 to 360.
+    pub platform_heading_deg: Option<f64>,
+    /// Tag 6 (within +/-20) and tag 90 (full +/-90).
+    pub platform_pitch_deg: Option<f64>,
+    /// Tag 7 (within +/-50) and tag 91 (full +/-90).
+    pub platform_roll_deg: Option<f64>,
+    /// Tag 10.
+    pub platform_designation: Option<String>,
+    /// Tag 11, for example "EO" or "IR".
+    pub image_source_sensor: Option<String>,
+    /// Tags 13 and 14.
+    pub sensor_position: Option<LatLon>,
+    /// Tag 15.
+    pub sensor_alt_msl_m: Option<f64>,
+    /// Tag 16.
+    pub sensor_hfov_deg: Option<f64>,
+    /// Tag 17.
+    pub sensor_vfov_deg: Option<f64>,
+    /// Tag 18: sensor azimuth relative to the platform's nose, 0 to 360.
+    pub sensor_rel_azimuth_deg: Option<f64>,
+    /// Tag 19: sensor elevation relative to the platform's longitudinal-transverse plane.
+    pub sensor_rel_elevation_deg: Option<f64>,
+    /// Tag 20: sensor roll relative to the platform, 0 to 360.
+    pub sensor_rel_roll_deg: Option<f64>,
+    /// Tag 21.
+    pub slant_range_m: Option<f64>,
+    /// Tag 22: width of the field of view at the frame centre.
+    pub target_width_m: Option<f64>,
+    /// Tags 23 and 24.
+    pub frame_center: Option<LatLon>,
+    /// Tag 25.
+    pub frame_center_elevation_msl_m: Option<f64>,
+    /// Corners in ST 0601 order: upper left, upper right, lower right,
+    /// lower left. Encoded both as offsets from the frame centre
+    /// (tags 26 to 33, needs `frame_center`) and as full positions (tags 82 to 89).
+    pub corners: Option<[LatLon; 4]>,
+    /// Tag 56.
+    pub platform_ground_speed_mps: Option<f64>,
+    /// Tag 59.
+    pub platform_call_sign: Option<String>,
+}
+
+/// Encodes one ST 0601 packet: key, BER length, local set and checksum.
+pub(crate) fn encode(meta: &UasMetadata) -> Vec<u8> {
+    let mut set = Vec::with_capacity(256);
+    push(
+        &mut set,
+        tag::PRECISION_TIME_STAMP,
+        &meta.timestamp_us.to_be_bytes(),
+    );
+    push_string(&mut set, tag::MISSION_ID, meta.mission_id.as_deref());
+    push_string(
+        &mut set,
+        tag::PLATFORM_TAIL_NUMBER,
+        meta.platform_tail_number.as_deref(),
+    );
+    if let Some(v) = finite(meta.platform_heading_deg) {
+        push(
+            &mut set,
+            tag::PLATFORM_HEADING,
+            &unsigned(wrap_360(v), 0.0, 360.0, 2),
+        );
+    }
+    if let Some(v) = meta.platform_pitch_deg {
+        push(&mut set, tag::PLATFORM_PITCH, &signed(v, 20.0, 2, true));
+        push(&mut set, tag::PLATFORM_PITCH_FULL, &signed(v, 90.0, 4, true));
+    }
+    if let Some(v) = meta.platform_roll_deg {
+        push(&mut set, tag::PLATFORM_ROLL, &signed(v, 50.0, 2, true));
+        push(&mut set, tag::PLATFORM_ROLL_FULL, &signed(v, 90.0, 4, true));
+    }
+    push_string(
+        &mut set,
+        tag::PLATFORM_DESIGNATION,
+        meta.platform_designation.as_deref(),
+    );
+    push_string(
+        &mut set,
+        tag::IMAGE_SOURCE_SENSOR,
+        meta.image_source_sensor.as_deref(),
+    );
+    if let Some(p) = meta.sensor_position {
+        push(&mut set, tag::SENSOR_LATITUDE, &signed(p.lat_deg, 90.0, 4, true));
+        push(
+            &mut set,
+            tag::SENSOR_LONGITUDE,
+            &signed(p.lon_deg, 180.0, 4, true),
+        );
+    }
+    if let Some(v) = finite(meta.sensor_alt_msl_m) {
+        push(
+            &mut set,
+            tag::SENSOR_TRUE_ALTITUDE,
+            &unsigned(v, -900.0, 19000.0, 2),
+        );
+    }
+    if let Some(v) = finite(meta.sensor_hfov_deg) {
+        push(&mut set, tag::SENSOR_HFOV, &unsigned(v, 0.0, 180.0, 2));
+    }
+    if let Some(v) = finite(meta.sensor_vfov_deg) {
+        push(&mut set, tag::SENSOR_VFOV, &unsigned(v, 0.0, 180.0, 2));
+    }
+    if let Some(v) = finite(meta.sensor_rel_azimuth_deg) {
+        push(
+            &mut set,
+            tag::SENSOR_REL_AZIMUTH,
+            &unsigned(wrap_360(v), 0.0, 360.0, 4),
+        );
+    }
+    if let Some(v) = meta.sensor_rel_elevation_deg {
+        push(
+            &mut set,
+            tag::SENSOR_REL_ELEVATION,
+            &signed(v, 180.0, 4, true),
+        );
+    }
+    if let Some(v) = finite(meta.sensor_rel_roll_deg) {
+        push(
+            &mut set,
+            tag::SENSOR_REL_ROLL,
+            &unsigned(wrap_360(v), 0.0, 360.0, 4),
+        );
+    }
+    if let Some(v) = finite(meta.slant_range_m) {
+        push(&mut set, tag::SLANT_RANGE, &unsigned(v, 0.0, 5_000_000.0, 4));
+    }
+    if let Some(v) = finite(meta.target_width_m) {
+        push(&mut set, tag::TARGET_WIDTH, &unsigned(v, 0.0, 10_000.0, 2));
+    }
+    if let Some(c) = meta.frame_center {
+        push(
+            &mut set,
+            tag::FRAME_CENTER_LATITUDE,
+            &signed(c.lat_deg, 90.0, 4, true),
+        );
+        push(
+            &mut set,
+            tag::FRAME_CENTER_LONGITUDE,
+            &signed(c.lon_deg, 180.0, 4, true),
+        );
+    }
+    if let Some(v) = finite(meta.frame_center_elevation_msl_m) {
+        push(
+            &mut set,
+            tag::FRAME_CENTER_ELEVATION,
+            &unsigned(v, -900.0, 19000.0, 2),
+        );
+    }
+    if let Some(corners) = meta.corners {
+        // Offsets cover +/-0.075 degrees; a farther corner would be clamped
+        // to a wrong position, so then only the full corners are sent.
+        let near = |c: LatLon| {
+            corners.iter().all(|k| {
+                (k.lat_deg - c.lat_deg).abs() <= 0.075 && (k.lon_deg - c.lon_deg).abs() <= 0.075
+            })
+        };
+        if let Some(c) = meta.frame_center.filter(|c| near(*c)) {
+            for (i, corner) in corners.iter().enumerate() {
+                let t = tag::OFFSET_CORNER_LAT_1 + 2 * i as u8;
+                push(&mut set, t, &signed(corner.lat_deg - c.lat_deg, 0.075, 2, true));
+                push(
+                    &mut set,
+                    t + 1,
+                    &signed(corner.lon_deg - c.lon_deg, 0.075, 2, true),
+                );
+            }
+        }
+        for (i, corner) in corners.iter().enumerate() {
+            let t = tag::CORNER_LAT_1 + 2 * i as u8;
+            push(&mut set, t, &signed(corner.lat_deg, 90.0, 4, true));
+            push(&mut set, t + 1, &signed(corner.lon_deg, 180.0, 4, true));
+        }
+    }
+    if let Some(v) = finite(meta.platform_ground_speed_mps) {
+        push(
+            &mut set,
+            tag::PLATFORM_GROUND_SPEED,
+            &[v.round().clamp(0.0, 255.0) as u8],
+        );
+    }
+    push_string(
+        &mut set,
+        tag::PLATFORM_CALL_SIGN,
+        meta.platform_call_sign.as_deref(),
+    );
+    push(&mut set, tag::LS_VERSION, &[LS_VERSION]);
+    seal(set)
+}
+
+/// Wraps a local set (without checksum) into a full packet and appends tag 1.
+fn seal(mut set: Vec<u8>) -> Vec<u8> {
+    set.extend_from_slice(&[tag::CHECKSUM, 2]);
+    let value_len = set.len() + 2;
+    let mut packet = Vec::with_capacity(UAS_LS_KEY.len() + 4 + value_len);
+    packet.extend_from_slice(&UAS_LS_KEY);
+    push_ber_length(&mut packet, value_len);
+    packet.extend_from_slice(&set);
+    let sum = checksum(&packet);
+    packet.extend_from_slice(&sum.to_be_bytes());
+    packet
+}
 
 /// ST 0601 checksum: the 16-bit sum of big-endian 16-bit words, from the first
 /// byte of the key up to and including the checksum's tag and length bytes.
