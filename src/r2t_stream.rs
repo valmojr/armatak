@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+const MAX_FPS: u32 = 30;
 /// Output frames are box-downscaled by an integer factor to fit this edge.
 const MAX_OUT_EDGE: u32 = 1280;
 /// Bounds of an explicit publish size (`uas:r2t_publish`).
@@ -1583,6 +1585,107 @@ pub(crate) mod capture {
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod engine {
+    use super::lock;
+    use crate::r2t::d3d;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::Mutex;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    /// The only way into the engine's graphics lock and R2T enumeration.
+    /// Sessions call it only from their owner thread, inside a tick or stop.
+    pub(crate) trait Engine {
+        /// Releases the graphics lock when dropped.
+        type Guard;
+
+        /// # Safety
+        /// Game thread only.
+        unsafe fn acquire(&self) -> Result<Self::Guard, String>;
+
+        /// Latest-rendered texture named `name`.
+        ///
+        /// # Safety
+        /// Game thread only, with the guard from `acquire` held.
+        unsafe fn find(&self, name: &CStr) -> Result<Option<(ID3D11Texture2D, u32)>, String>;
+    }
+
+    /// The real engine, through `RVExtensionGLock` and
+    /// `RVExtensionGGetR2TTexture`.
+    pub(crate) struct RealEngine;
+
+    /// Owned (AddRef'd) texture pointers and frame ids from one enumeration.
+    static FOUND: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn on_texture(
+        texture: *mut c_void,
+        _srv: *mut c_void,
+        _rtv: *mut c_void,
+        _width: u32,
+        _height: u32,
+        frame: u32,
+        _name: *const c_char,
+    ) {
+        let _ = std::panic::catch_unwind(|| {
+            let Some(tex) = ID3D11Texture2D::from_raw_borrowed(&texture) else {
+                return;
+            };
+            let mut found = lock(&FOUND);
+            if found.len() < 4 {
+                found.push((tex.clone().into_raw() as usize, frame));
+            }
+        });
+    }
+
+    impl Engine for RealEngine {
+        type Guard = d3d::Guard;
+
+        unsafe fn acquire(&self) -> Result<d3d::Guard, String> {
+            let api = d3d::api()?;
+            let raw = (api.lock)();
+            if raw.is_null() {
+                return Err("graphics lock failed".into());
+            }
+            Ok(d3d::Guard(raw))
+        }
+
+        unsafe fn find(&self, name: &CStr) -> Result<Option<(ID3D11Texture2D, u32)>, String> {
+            let api = d3d::api()?;
+            lock(&FOUND).clear();
+            (api.get)(name.as_ptr(), on_texture);
+            let found: Vec<(ID3D11Texture2D, u32)> = std::mem::take(&mut *lock(&FOUND))
+                .into_iter()
+                .map(|(p, f)| (ID3D11Texture2D::from_raw(p as *mut c_void), f))
+                .collect();
+            let keyed: Vec<(u32, ())> = found.iter().map(|(_, f)| (*f, ())).collect();
+            Ok(crate::r2t::best_match(&keyed).and_then(|i| found.into_iter().nth(i)))
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use engine::Engine;
+
+// ------------------------------------------------------------------ session
+
+fn spawn_worker(
+    name: &str,
+    sh: &Arc<Shared>,
+    f: fn(Arc<Shared>),
+) -> Result<mpsc::Receiver<()>, String> {
+    let (tx, rx) = mpsc::channel::<()>();
+    let sh = Arc::clone(sh);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _done = tx;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sh)));
+        })
+        .map(|_| rx)
+        .map_err(|e| format!("ERR_THREAD {e}"))
+}
+
 /// An explicit publish size: even edges within bounds (x264 needs even
 /// edges for yuv420p).
 fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
@@ -1594,6 +1697,19 @@ fn validate_out_size(w: u32, h: u32) -> Result<(), String> {
             "ERR_INVALID_SIZE even {MIN_OUT_EDGE}..{MAX_PUBLISH_EDGE}"
         ))
     }
+}
+
+fn validate_start(name: &str, fps: u32, mode: Mode, url: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err("ERR_INVALID_NAME".into());
+    }
+    if !(1..=MAX_FPS).contains(&fps) {
+        return Err(format!("ERR_INVALID_FPS 1..{MAX_FPS}"));
+    }
+    if mode == Mode::Publish {
+        validate_url(url).map_err(String::from)?;
+    }
+    Ok(())
 }
 
 /// Kills ffmpeg without taking locks; for DLL detach.
