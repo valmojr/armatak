@@ -35,6 +35,95 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+/// What a tick does. The first three are diagnostics with no encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Take and release the graphics lock.
+    Lock,
+    /// Lock and enumerate the texture.
+    Enum,
+    /// Lock, enumerate, copy and map; frames are discarded.
+    Copy,
+    /// Full capture, published through ffmpeg.
+    Publish,
+}
+
+impl Mode {
+    fn parse(s: &str) -> Option<Mode> {
+        match s {
+            "lock" => Some(Mode::Lock),
+            "enum" => Some(Mode::Enum),
+            "copy" => Some(Mode::Copy),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Mode::Lock => "lock",
+            Mode::Enum => "enum",
+            Mode::Copy => "copy",
+            Mode::Publish => "publish",
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A captured frame: tight rows of 4-byte pixels.
+pub(crate) struct Frame {
+    width: u32,
+    height: u32,
+    layout: Layout,
+    frame_id: u32,
+    data: Vec<u8>,
+    /// What the game measured in the tick that copied this frame.
+    meta: Option<Arc<FrameMeta>>,
+}
+
+/// One-frame mailbox between capture and encoder.
+#[derive(Default)]
+struct Mailbox {
+    slot: Mutex<Option<Frame>>,
+    ready: Condvar,
+    /// Set on stop: no frame is kept and `take` returns at once.
+    closed: AtomicBool,
+}
+
+impl Mailbox {
+    /// Stores the frame; returns true when it replaced an unsent one.
+    fn put(&self, frame: Frame) -> bool {
+        let mut slot = lock(&self.slot);
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let replaced = slot.replace(frame).is_some();
+        drop(slot);
+        self.ready.notify_one();
+        replaced
+    }
+
+    fn take(&self, timeout: Duration) -> Option<Frame> {
+        let slot = lock(&self.slot);
+        let (mut slot, _) = self
+            .ready
+            .wait_timeout_while(slot, timeout, |s| {
+                s.is_none() && !self.closed.load(Ordering::Relaxed)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    }
+
+    /// Stop: drops the unsent frame, refuses new ones and wakes the encoder.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        lock(&self.slot).take();
+        self.ready.notify_all();
+    }
+}
+
 // ---------------------------------------------------------------- validation
 
 /// Accepts `rtsp://` or `rtsps://` URLs made of printable ASCII, with a host.
@@ -260,6 +349,17 @@ pub fn on_unload() {
 mod tests {
     use super::*;
 
+    fn frame(w: u32, h: u32, layout: Layout, px: [u8; 4]) -> Frame {
+        Frame {
+            width: w,
+            height: h,
+            layout,
+            frame_id: 1,
+            data: px.repeat((w * h) as usize),
+                meta: None,
+        }
+    }
+
     #[test]
     fn urls_are_validated() {
         assert!(validate_url("rtsp://127.0.0.1:8554/uas1").is_ok());
@@ -294,5 +394,27 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-rtsp_transport", "tcp"]));
         assert!(args.windows(2).any(|w| w == ["-g", "30"]));
         assert!(args.iter().all(|a| !a.contains(' ')));
+    }
+    #[test]
+    fn mailbox_keeps_only_latest() {
+        let m = Mailbox::default();
+        assert!(!m.put(frame(2, 2, Layout::Bgra, [1; 4])));
+        let mut second = frame(2, 2, Layout::Bgra, [2; 4]);
+        second.frame_id = 2;
+        assert!(m.put(second));
+        assert_eq!(m.take(Duration::ZERO).map(|f| f.frame_id), Some(2));
+        assert!(m.take(Duration::from_millis(1)).is_none());
+    }
+
+
+    #[test]
+    fn closed_mailbox_keeps_nothing_and_never_waits() {
+        let m = Mailbox::default();
+        m.put(frame(2, 2, Layout::Bgra, [1; 4]));
+        m.close();
+        assert!(!m.put(frame(2, 2, Layout::Bgra, [2; 4])));
+        let start = Instant::now();
+        assert!(m.take(Duration::from_secs(5)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
