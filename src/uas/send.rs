@@ -220,7 +220,9 @@ pub fn send_uas_system(ctx: Context, payload: UasSystemPayload) -> &'static str 
         mount_orientation_packet_for_component(
             system_id,
             CAMERA_COMPONENT_ID,
+            primary_roll,
             primary_pitch,
+            normalize_signed_deg(primary_yaw - payload.yaw_deg),
             primary_yaw,
         ),
         camera_fov_status_packet_for_component(
@@ -256,7 +258,9 @@ pub fn send_uas_system(ctx: Context, payload: UasSystemPayload) -> &'static str 
         packets.push(mount_orientation_packet_for_component(
             system_id,
             TURRET_CAMERA_COMPONENT_ID,
+            payload.gimbal_roll_deg,
             payload.gimbal_pitch_deg,
+            normalize_signed_deg(payload.gimbal_yaw_deg - payload.yaw_deg),
             payload.gimbal_yaw_deg,
         ));
         packets.push(camera_fov_status_packet_for_component(

@@ -495,17 +495,22 @@ pub(crate) fn video_stream_status_packet_for_component(
     build_v2_packet(system_id, component_id, 270, &msg, 59)
 }
 
+/// MOUNT_ORIENTATION: roll, pitch, yaw relative to the vehicle, then the
+/// extension yaw_absolute (from north).
 pub(crate) fn mount_orientation_packet_for_component(
     system_id: u8,
     component_id: u8,
+    roll_deg: f32,
     pitch_deg: f32,
-    yaw_deg: f32,
+    relative_yaw_deg: f32,
+    absolute_yaw_deg: f32,
 ) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(16);
+    let mut msg = Vec::with_capacity(20);
     msg.extend_from_slice(&(Utc::now().timestamp_millis().max(0) as u32).to_le_bytes());
+    msg.extend_from_slice(&roll_deg.to_le_bytes());
     msg.extend_from_slice(&pitch_deg.to_le_bytes());
-    msg.extend_from_slice(&0f32.to_le_bytes());
-    msg.extend_from_slice(&normalize_heading_deg(yaw_deg).to_le_bytes());
+    msg.extend_from_slice(&relative_yaw_deg.to_le_bytes());
+    msg.extend_from_slice(&normalize_heading_deg(absolute_yaw_deg).to_le_bytes());
 
     build_v2_packet(system_id, component_id, 265, &msg, 26)
 }

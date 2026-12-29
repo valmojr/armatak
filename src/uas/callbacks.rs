@@ -883,14 +883,18 @@ fn requested_message_packets(system_id: u8, requested_message: u32) -> Vec<Vec<u
             let mut packets = vec![mount_orientation_packet_for_component(
                 system_id,
                 CAMERA_COMPONENT_ID,
+                0.0,
                 system.fpv_pitch_deg,
+                0.0,
                 system.fpv_yaw_deg,
             )];
             if system.has_turret_camera {
                 packets.push(mount_orientation_packet_for_component(
                     system_id,
                     TURRET_CAMERA_COMPONENT_ID,
+                    0.0,
                     system.gimbal_pitch_deg,
+                    normalize_signed_deg(system.gimbal_yaw_deg - system.fpv_yaw_deg),
                     system.gimbal_yaw_deg,
                 ));
             }
