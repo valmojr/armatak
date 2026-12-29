@@ -28,6 +28,17 @@ pub(crate) fn time_boot_ms() -> u32 {
     BOOT.get_or_init(Instant::now).elapsed().as_millis().min(u32::MAX as u128) as u32
 }
 
+/// Angle in radians wrapped to (-pi, pi], as ATTITUDE requires.
+fn wrap_pi_rad(deg: f32) -> f32 {
+    let d = ((deg % 360.0) + 360.0) % 360.0;
+    (if d > 180.0 { d - 360.0 } else { d }).to_radians()
+}
+
+/// Centidegrees 0..=35999 (36000 rounds back to 0).
+fn centidegrees(deg: f32) -> u16 {
+    ((normalize_heading_deg(deg) * 100.0).round() as u32 % 36000) as u16
+}
+
 pub(crate) fn heartbeat_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
     let mut msg = Vec::with_capacity(9);
     let custom_mode = if payload.flying { 5u32 } else { 0u32 };
@@ -114,7 +125,7 @@ pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u
         (payload.groundspeed_mps * payload.heading_deg.to_radians().sin() * 100.0).round() as i16;
     let vy =
         (payload.groundspeed_mps * payload.heading_deg.to_radians().cos() * 100.0).round() as i16;
-    let heading = (normalize_heading_deg(payload.heading_deg) * 100.0).round() as u16;
+    let heading = centidegrees(payload.heading_deg);
 
     let mut msg = Vec::with_capacity(28);
     msg.extend_from_slice(&time_boot_ms().to_le_bytes());
@@ -130,9 +141,10 @@ pub(crate) fn global_position_int_packet(payload: &UasTelemetryPayload) -> Vec<u
 }
 
 pub(crate) fn attitude_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let roll = payload.roll_deg.to_radians();
-    let pitch = payload.pitch_deg.to_radians();
-    let yaw = payload.yaw_deg.to_radians();
+    // Aeronautical frame, ZYX, each angle in -pi..pi.
+    let roll = wrap_pi_rad(payload.roll_deg);
+    let pitch = wrap_pi_rad(payload.pitch_deg);
+    let yaw = wrap_pi_rad(payload.yaw_deg);
 
     let mut msg = Vec::with_capacity(28);
     msg.extend_from_slice(&time_boot_ms().to_le_bytes());
@@ -146,7 +158,7 @@ pub(crate) fn attitude_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
 }
 
 pub(crate) fn vfr_hud_packet(payload: &UasTelemetryPayload) -> Vec<u8> {
-    let heading = normalize_heading_deg(payload.heading_deg).round() as i16;
+    let heading = (normalize_heading_deg(payload.heading_deg).round() as i16) % 360;
     let throttle = if payload.flying { 50u16 } else { 0u16 };
 
     let mut msg = Vec::with_capacity(20);

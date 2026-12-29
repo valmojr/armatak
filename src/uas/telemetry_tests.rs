@@ -11,6 +11,79 @@ use super::wire::{decode, find, Frame};
 use crate::klv::frame::{FrameMeta, Labels, MapTransform, V3};
 use crate::klv::st0601;
 
+/// The script's base fields: address, uuid, callsign, type, lat, lon,
+/// alt (MSL), rel_alt (above ground), heading, speed, roll, pitch, yaw,
+/// armed, landed, gimbal roll, pitch, yaw, uri, hfov, vfov, image lat, lon,
+/// alt, has turret, battery.
+fn base(lat: f64, lon: f64, alt: f64, rel: f64, heading: f64, speed: f64, rpy: [f64; 3]) -> String {
+    format!(
+        r#""10.0.0.1:14550","00112233-4455-6677-8899-aabbccddeeff","Falcon",2,{lat:.9},{lon:.9},{alt},{rel},{heading},{speed},{},{},{},1,0,0,-30,{heading},"rtsp://10.0.0.5:8554/uas1",60,34,{lat:.9},{lon:.9},{},1,80"#,
+        rpy[0],
+        rpy[1],
+        rpy[2],
+        alt - rel
+    )
+}
+
+fn broadcast(system_id: u8, fields: &str) -> Vec<Frame> {
+    let payload = UasSystemPayload::from_arma(format!("[{fields}]")).expect("payload");
+    forget_system(system_id);
+    record_system(system_id, "Falcon", &payload);
+    let system = latest_system(system_id).unwrap();
+    let frames = system_packets(system_id, "Falcon", &payload, &system)
+        .iter()
+        .map(|p| decode(p))
+        .collect();
+    forget_system(system_id);
+    frames
+}
+
+fn one(frames: &[Frame], id: u32, component: u8) -> &Frame {
+    let found = find(frames, id, component);
+    assert_eq!(found.len(), 1, "message {id} from component {component}");
+    found[0]
+}
+
+const NO_CAMERAS: &str = r#",[0,0,0],["",-90,0,0,60,34,0,0,0,0],[]"#;
+
+
+/// ATTITUDE in -pi..pi, inverted flight included, and the heading
+/// 0..359.99 in centidegrees.
+#[test]
+fn attitude_ranges() {
+    let frames = broadcast(
+        236,
+        &format!(
+            "{}{}",
+            base(
+                39.9,
+                25.24,
+                1204.0,
+                239.0,
+                359.999,
+                0.0,
+                [170.0, -20.0, 270.0]
+            ),
+            NO_CAMERAS
+        ),
+    );
+    let att = one(&frames, 30, 1);
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    assert!(close(att.f32(4), 170f32.to_radians()));
+    assert!(close(att.f32(8), (-20f32).to_radians()));
+    assert!(
+        close(att.f32(12), (-90f32).to_radians()),
+        "yaw 270 is -pi/2"
+    );
+    assert_eq!(
+        one(&frames, 33, 1).u16(26),
+        0,
+        "359.999 rounds to 0, not 36000"
+    );
+    assert_eq!(one(&frames, 74, 1).i16(16), 0);
+}
+
+
 /// AUTOPILOT_VERSION carries the same identity, now at the wire offsets:
 /// uid after capabilities, uid2 after the 60 base bytes.
 #[test]
