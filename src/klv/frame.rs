@@ -253,6 +253,21 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    pub(crate) fn sample() -> FrameMeta {
+        FrameMeta {
+            utc_us: 1_766_000_000_000_000,
+            sensor: [15000.0, 16000.0, 400.0],
+            platform_dir: [0.0, 1.0, 0.0],
+            platform_up: [0.0, 0.0, 1.0],
+            cam_dir: [0.0, 0.70710678, -0.70710678],
+            cam_up: [0.0, 0.70710678, 0.70710678],
+            fov: 0.5,
+            velocity: [3.0, 4.0, 0.0],
+            vision: 2,
+            centre: Some([15000.0, 16300.0, 100.0]),
+            corners: None,
+        }
+    }
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
@@ -272,4 +287,100 @@ pub(crate) mod tests {
         assert!(MapTransform::from_samples(&[1.0, 2.0]).is_err());
     }
 
+    #[test]
+    fn platform_attitude_heading_pitch_roll() {
+        let mut m = sample();
+        assert_eq!(m.platform_attitude().map(|a| a.0.round()), Some(0.0));
+        // Heading east, nose 10 degrees up, right wing 20 degrees down.
+        let (p, r) = (10f64.to_radians(), 20f64.to_radians());
+        let d = [p.cos(), 0.0, p.sin()];
+        // Level right vector for heading east is south: (0, -1, 0).
+        let right_level = [0.0, -1.0, 0.0];
+        let up_level = cross(right_level, d);
+        let right = [
+            right_level[0] * r.cos() - up_level[0] * r.sin(),
+            right_level[1] * r.cos() - up_level[1] * r.sin(),
+            right_level[2] * r.cos() - up_level[2] * r.sin(),
+        ];
+        let up = cross(right, d);
+        m.platform_dir = d;
+        m.platform_up = up;
+        let (h, pi, ro) = m.platform_attitude().unwrap();
+        assert!(close(h, 90.0, 1e-9), "{h}");
+        assert!(close(pi, 10.0, 1e-9), "{pi}");
+        assert!(close(ro, 20.0, 1e-9), "{ro}");
+    }
+
+    #[test]
+    fn sensor_relative_angles() {
+        let mut m = sample();
+        let (az, el, roll) = m.sensor_relative().unwrap();
+        assert!(close(az, 0.0, 1e-6) && close(el, -45.0, 1e-6) && close(roll, 0.0, 1e-6));
+        // Looking right and 30 down, image rolled 10 degrees clockwise.
+        let (a, e, r) = (90f64.to_radians(), (-30f64).to_radians(), 10f64.to_radians());
+        let d = [a.sin() * e.cos(), a.cos() * e.cos(), e.sin()];
+        let u0 = [-a.sin() * e.sin(), -a.cos() * e.sin(), e.cos()];
+        let r0 = cross(d, u0);
+        m.cam_dir = d;
+        m.cam_up = [
+            u0[0] * r.cos() + r0[0] * r.sin(),
+            u0[1] * r.cos() + r0[1] * r.sin(),
+            u0[2] * r.cos() + r0[2] * r.sin(),
+        ];
+        let (az, el, roll) = m.sensor_relative().unwrap();
+        assert!(close(az, 90.0, 1e-6), "{az}");
+        assert!(close(el, -30.0, 1e-6), "{el}");
+        assert!(close(roll, 10.0, 1e-6), "{roll}");
+        // Straight down with the nose at the top of the picture: no roll.
+        m.cam_dir = [0.0, 0.0, -1.0];
+        m.cam_up = [0.0, 1.0, 0.0];
+        let (_, el, roll) = m.sensor_relative().unwrap();
+        assert!(close(el, -90.0, 1e-6) && close(roll.min(360.0 - roll), 0.0, 1e-6), "{roll}");
+    }
+
+    #[test]
+    fn values_for_st0601() {
+        let m = sample();
+        let u = m.to_uas(
+            &altis(),
+            &Labels {
+                callsign: "UAV-1".into(),
+                platform: "AR-2 Darter".into(),
+            },
+            1024.0 / 576.0,
+        );
+        let (hfov, vfov) = (u.sensor_hfov_deg.unwrap(), u.sensor_vfov_deg.unwrap());
+        assert!(close(vfov, 2.0 * 0.5f64.atan().to_degrees(), 1e-9));
+        assert!(close(hfov, 2.0 * (0.5f64 * 1024.0 / 576.0).atan().to_degrees(), 1e-9));
+        assert!(close(u.slant_range_m.unwrap(), (300f64.powi(2) * 2.0).sqrt(), 1e-9));
+        assert_eq!(u.sensor_alt_msl_m, Some(400.0));
+        assert_eq!(u.frame_center_elevation_msl_m, Some(100.0));
+        assert_eq!(u.platform_ground_speed_mps, Some(5.0));
+        assert_eq!(u.image_source_sensor.as_deref(), Some("IR"));
+        assert_eq!(u.platform_tail_number.as_deref(), Some("UAV-1"));
+        assert_eq!(u.platform_designation.as_deref(), Some("AR-2 Darter"));
+        assert_eq!(u.timestamp_us, m.utc_us);
+        assert!(u.corners.is_none());
+    }
+
+    #[test]
+    fn tick_values_parse() {
+        let mut v = vec![0.0; TICK_VALUES];
+        v[0] = 1.0;
+        v[15] = 0.5;
+        v[19] = 1.0;
+        v[20] = 1.0;
+        v[23] = 7.0;
+        let m = FrameMeta::from_tick(&v, 5).unwrap();
+        assert_eq!(m.sensor, [1.0, 0.0, 0.0]);
+        assert_eq!(m.centre, Some([0.0, 0.0, 7.0]));
+        assert!(m.corners.is_none());
+        assert_eq!((m.vision, m.utc_us, m.fov), (1, 5, 0.5));
+        v[24] = 1.0;
+        v[36] = 9.0;
+        assert_eq!(FrameMeta::from_tick(&v, 5).unwrap().corners.unwrap()[3], [0.0, 0.0, 9.0]);
+        assert!(FrameMeta::from_tick(&v[..10], 5).is_err());
+        v[3] = f64::NAN;
+        assert!(FrameMeta::from_tick(&v, 5).is_err());
+    }
 }
