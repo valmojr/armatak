@@ -1,4 +1,4 @@
-use arma_rs::{FromArma, FromArmaError};
+use arma_rs::{FromArma, FromArmaError, Value};
 
 pub struct UasTelemetryPayload {
     pub address: String,
@@ -45,6 +45,68 @@ pub struct UasSystemPayload {
     pub image_alt_msl_m: f32,
     pub has_turret_camera: bool,
     pub battery_remaining_pct: i8,
+    /// Published size and frame rate, when the mod publishes the cameras.
+    pub video_format: Option<VideoFormat>,
+    /// What the driver camera shows, measured by the mod.
+    pub driver_view: Option<CameraViewBlock>,
+    /// What the turret camera shows; `None` without a turret.
+    pub turret_view: Option<CameraViewBlock>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoFormat {
+    pub width: u16,
+    pub height: u16,
+    pub fps: f32,
+}
+
+/// One camera as the mod measured it: the URI that shows it and its view.
+/// Angles in degrees: pitch above the horizon, yaw from true north
+/// clockwise, roll right side down. FOV of the published 16:9 picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraViewBlock {
+    pub uri: String,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub roll_deg: f32,
+    pub hfov_deg: f32,
+    pub vfov_deg: f32,
+    /// Where the view axis meets the ground: lat, lon, MSL metres.
+    pub centre: Option<(f64, f64, f32)>,
+}
+
+/// Base fields of `uas:send_uas_system`.
+const SYSTEM_FIELDS: usize = 26;
+
+fn parse_format(value: &Value) -> Option<VideoFormat> {
+    let (w, h, fps) = <(f64, f64, f64)>::from_arma(value.to_string()).ok()?;
+    let ok = |v: f64| v.is_finite() && (1.0..=8192.0).contains(&v);
+    (ok(w) && ok(h) && fps.is_finite() && fps > 0.0).then(|| VideoFormat {
+        width: w.round() as u16,
+        height: h.round() as u16,
+        fps: fps as f32,
+    })
+}
+
+/// `[uri, pitch, yaw, roll, hfov, vfov, hasCentre, lat, lon, alt]`, or `[]`.
+fn parse_view(value: &Value) -> Option<CameraViewBlock> {
+    let (uri, pitch, yaw, roll, hfov, vfov, has_centre, lat, lon, alt) =
+        <(String, f32, f32, f32, f32, f32, i32, f64, f64, f32)>::from_arma(value.to_string())
+            .ok()?;
+    if ![pitch, yaw, roll, hfov, vfov].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let centre = (has_centre != 0 && lat.is_finite() && lon.is_finite() && alt.is_finite())
+        .then_some((lat, lon, alt));
+    Some(CameraViewBlock {
+        uri: uri.trim().to_string(),
+        pitch_deg: pitch.clamp(-90.0, 90.0),
+        yaw_deg: yaw,
+        roll_deg: roll,
+        hfov_deg: hfov.clamp(0.1, 179.0),
+        vfov_deg: vfov.clamp(0.1, 179.0),
+        centre,
+    })
 }
 
 impl FromArma for UasTelemetryPayload {
@@ -101,7 +163,17 @@ impl FromArma for UasTelemetryPayload {
 }
 
 impl FromArma for UasSystemPayload {
+    /// The 26 base fields, optionally followed by `[width, height, fps]`, the
+    /// driver view and the turret view (`[]` without a turret).
     fn from_arma(data: String) -> Result<Self, FromArmaError> {
+        let values: Vec<Value> = FromArma::from_arma(data)?;
+        let (base, extra) = if values.len() == SYSTEM_FIELDS + 3 {
+            let (base, extra) = values.split_at(SYSTEM_FIELDS);
+            (base.to_vec(), Some(extra.to_vec()))
+        } else {
+            (values, None)
+        };
+        let data = Value::Array(base).to_string();
         let (
             address,
             entity_uuid,
@@ -185,13 +257,16 @@ impl FromArma for UasSystemPayload {
             image_alt_msl_m,
             has_turret_camera: has_turret_camera != 0,
             battery_remaining_pct: battery_remaining_pct.clamp(0, 100) as i8,
+            video_format: extra.as_ref().and_then(|e| parse_format(&e[0])),
+            driver_view: extra.as_ref().and_then(|e| parse_view(&e[1])),
+            turret_view: extra.as_ref().and_then(|e| parse_view(&e[2])),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{UasSystemPayload, UasTelemetryPayload};
+    use super::{UasSystemPayload, UasTelemetryPayload, VideoFormat};
     use arma_rs::FromArma;
 
     #[test]
@@ -252,5 +327,37 @@ mod tests {
         assert_eq!(payload.image_alt_msl_m, 50.0);
         assert!(payload.has_turret_camera);
         assert_eq!(payload.battery_remaining_pct, 100);
+        assert!(payload.video_format.is_none());
+        assert!(payload.driver_view.is_none());
+        assert!(payload.turret_view.is_none());
+    }
+
+    #[test]
+    fn parses_camera_views_after_the_base_fields() {
+        let base = r#""10.0.0.1:14550","00112233-4455-6677-8899-aabbccddeeff","Falcon",2,-30.1,-51.2,100.5,25.25,90.0,12.5,1.0,2.0,3.0,1,0,4.0,5.0,6.0,"rtsp://10.0.0.5:8554/uas1",60.0,40.0,-30.2,-51.3,50.0,1,80"#;
+        let payload = UasSystemPayload::from_arma(format!(
+            r#"[{base},[1024,576,15],["rtsp://10.0.0.5:8554/uas1_driver",-10.5,91.0,1.5,74.0,45.0,1,-30.25,-51.25,12.5],["rtsp://10.0.0.5:8554/uas1_turret",-45.0,180.0,0,10.0,5.7,0,0,0,0]]"#
+        ))
+        .expect("system payload with views should parse");
+        assert_eq!(payload.battery_remaining_pct, 80);
+        assert_eq!(
+            payload.video_format,
+            Some(VideoFormat { width: 1024, height: 576, fps: 15.0 })
+        );
+        let driver = payload.driver_view.expect("driver view");
+        assert_eq!(driver.uri, "rtsp://10.0.0.5:8554/uas1_driver");
+        assert_eq!((driver.pitch_deg, driver.yaw_deg, driver.roll_deg), (-10.5, 91.0, 1.5));
+        assert_eq!((driver.hfov_deg, driver.vfov_deg), (74.0, 45.0));
+        assert_eq!(driver.centre, Some((-30.25, -51.25, 12.5)));
+        let turret = payload.turret_view.expect("turret view");
+        assert_eq!(turret.uri, "rtsp://10.0.0.5:8554/uas1_turret");
+        assert_eq!(turret.centre, None);
+
+        let no_turret = UasSystemPayload::from_arma(format!(
+            r#"[{base},[1024,576,15],["rtsp://10.0.0.5:8554/uas1",0,90,0,74,45,0,0,0,0],[]]"#
+        ))
+        .expect("system payload without turret should parse");
+        assert!(no_turret.driver_view.is_some());
+        assert!(no_turret.turret_view.is_none());
     }
 }
