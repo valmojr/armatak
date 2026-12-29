@@ -429,4 +429,110 @@ mod tests {
         assert_eq!(v, [0x7F, 0x81, 0x80, 0x82, 0x01, 0x2C]);
     }
 
+    fn full_metadata() -> UasMetadata {
+        UasMetadata {
+            timestamp_us: 1_766_000_000_000_000,
+            mission_id: Some("KLV EXPERIMENT".into()),
+            platform_tail_number: Some("KLV-1".into()),
+            platform_heading_deg: Some(159.9744),
+            platform_pitch_deg: Some(-0.43),
+            platform_roll_deg: Some(12.5),
+            platform_designation: Some("SIM UAV".into()),
+            image_source_sensor: Some("EO".into()),
+            sensor_position: Some(LatLon { lat_deg: 39.9, lon_deg: 25.1 }),
+            sensor_alt_msl_m: Some(450.0),
+            sensor_hfov_deg: Some(30.0),
+            sensor_vfov_deg: Some(16.9),
+            sensor_rel_azimuth_deg: Some(270.0),
+            sensor_rel_elevation_deg: Some(-26.5),
+            sensor_rel_roll_deg: Some(0.0),
+            slant_range_m: Some(670.8),
+            target_width_m: Some(359.5),
+            frame_center: Some(LatLon { lat_deg: 39.905, lon_deg: 25.105 }),
+            frame_center_elevation_msl_m: Some(150.0),
+            corners: Some([
+                LatLon { lat_deg: 39.906, lon_deg: 25.104 },
+                LatLon { lat_deg: 39.906, lon_deg: 25.106 },
+                LatLon { lat_deg: 39.904, lon_deg: 25.106 },
+                LatLon { lat_deg: 39.904, lon_deg: 25.104 },
+            ]),
+            platform_ground_speed_mps: Some(20.0),
+            platform_call_sign: Some("SIM 1".into()),
+        }
+    }
+
+    /// Walks the local set, checking framing; returns (tag, value) pairs.
+    fn parse(packet: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        assert_eq!(&packet[..16], &UAS_LS_KEY);
+        let (len, mut pos) = match packet[16] {
+            l if l < 128 => (l as usize, 17),
+            l => {
+                let n = (l & 0x7F) as usize;
+                let len = packet[17..17 + n]
+                    .iter()
+                    .fold(0usize, |a, &b| (a << 8) | b as usize);
+                (len, 17 + n)
+            }
+        };
+        assert_eq!(pos + len, packet.len());
+        let mut items = Vec::new();
+        while pos < packet.len() {
+            let t = packet[pos];
+            let l = packet[pos + 1] as usize;
+            assert!(l < 128);
+            items.push((t, packet[pos + 2..pos + 2 + l].to_vec()));
+            pos += 2 + l;
+        }
+        items
+    }
+
+    #[test]
+    fn packet_framing_order_and_checksum() {
+        let packet = encode(&full_metadata());
+        assert!(packet.len() > 127 + 18, "long-form length is exercised");
+        let items = parse(&packet);
+        assert_eq!(items.first().unwrap().0, tag::PRECISION_TIME_STAMP);
+        assert_eq!(items[items.len() - 2].0, tag::LS_VERSION);
+        let (last_tag, sum) = items.last().unwrap();
+        assert_eq!(*last_tag, tag::CHECKSUM);
+        let expected = checksum(&packet[..packet.len() - 2]);
+        assert_eq!(sum.as_slice(), expected.to_be_bytes());
+        let tags: Vec<u8> = items.iter().map(|(t, _)| *t).collect();
+        for t in [5, 6, 7, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 56, 59, 90, 91] {
+            assert!(tags.contains(&t), "tag {t} missing");
+        }
+        for t in 26..=33 {
+            assert!(tags.contains(&t), "offset corner tag {t} missing");
+        }
+        for t in 82..=89 {
+            assert!(tags.contains(&t), "full corner tag {t} missing");
+        }
+        assert!(!tags.contains(&75) && !tags.contains(&78));
+    }
+
+    #[test]
+    fn minimal_packet_has_time_version_checksum() {
+        let packet = encode(&UasMetadata {
+            timestamp_us: 1,
+            ..Default::default()
+        });
+        let tags: Vec<u8> = parse(&packet).iter().map(|(t, _)| *t).collect();
+        assert_eq!(tags, [2, 65, 1]);
+    }
+
+    #[test]
+    fn strings_are_ascii_and_bounded() {
+        let packet = encode(&UasMetadata {
+            mission_id: Some("Ação".into()),
+            platform_call_sign: Some("x".repeat(300)),
+            platform_designation: Some(String::new()),
+            ..Default::default()
+        });
+        let items = parse(&packet);
+        let mission = items.iter().find(|(t, _)| *t == 3).unwrap();
+        assert_eq!(mission.1, b"A??o");
+        let call = items.iter().find(|(t, _)| *t == 59).unwrap();
+        assert_eq!(call.1.len(), 127);
+        assert!(!items.iter().any(|(t, _)| *t == 10));
+    }
 }
