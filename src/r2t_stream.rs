@@ -2090,12 +2090,150 @@ fn stop_all<E: Engine>(sessions: Vec<Session>, engine: &E) -> Vec<String> {
         .collect()
 }
 
+// ----------------------------------------------------------------- commands
+
+/// Sessions by key. The old single-session commands use the key "".
+/// Several keyed sessions publish the cameras of one UAV at once (see
+/// `uas:r2t_cam_publish`).
+#[cfg(windows)]
+static SESSIONS: Mutex<Vec<(String, Session)>> = Mutex::new(Vec::new());
+/// The most recently started session, for `uas:r2t_status`.
+static LAST: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+/// The last session of each key, kept after it stops for its final status.
+static LAST_BY_KEY: Mutex<Vec<(String, Arc<Shared>)>> = Mutex::new(Vec::new());
+const MAX_SESSIONS: usize = 4;
+/// Keys kept in `LAST_BY_KEY`; the oldest stopped session goes first.
+const MAX_REMEMBERED: usize = 16;
+const DEFAULT_KEY: &str = "";
+
+fn valid_key(key: &str) -> bool {
+    key.is_empty() || (key.len() <= 32 && valid_name(key))
+}
+
+fn remember(key: &str, sh: &Arc<Shared>) {
+    *lock(&LAST) = Some(Arc::clone(sh));
+    let mut last = lock(&LAST_BY_KEY);
+    last.retain(|(k, _)| k != key);
+    last.push((key.to_string(), Arc::clone(sh)));
+    forget_oldest_stopped(&mut last, MAX_REMEMBERED);
+}
+
+/// Drops the oldest stopped sessions until at most `max` remain; running
+/// ones are kept (there are at most `MAX_SESSIONS`).
+fn forget_oldest_stopped(last: &mut Vec<(String, Arc<Shared>)>, max: usize) {
+    while last.len() > max {
+        match last.iter().position(|(_, s)| s.stopping()) {
+            Some(i) => {
+                last.remove(i);
+            }
+            None => break,
+        }
+    }
+}
+
+fn start_cmd(name: String, fps: u32, mode: Mode, url: String) -> String {
+    start_cmd_sized(name, fps, mode, url, None, None)
+}
+
+fn start_cmd_sized(
+    name: String,
+    fps: u32,
+    mode: Mode,
+    url: String,
+    out_size: Option<(u32, u32)>,
+    klv: Option<KlvConfig>,
+) -> String {
+    start_keyed(DEFAULT_KEY.into(), name, fps, mode, url, out_size, klv)
+}
+
+fn start_keyed(
+    key: String,
+    name: String,
+    fps: u32,
+    mode: Mode,
+    url: String,
+    out_size: Option<(u32, u32)>,
+    klv: Option<KlvConfig>,
+) -> String {
+    if !valid_key(&key) {
+        return "ERR_INVALID_KEY".into();
+    }
+    if let Err(e) = validate_start(&name, fps, mode, &url) {
+        return e;
+    }
+    if let Some((w, h)) = out_size {
+        if let Err(e) = validate_out_size(w, h) {
+            return e;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = klv;
+        "ERR_UNSUPPORTED_PLATFORM".into()
+    }
+    #[cfg(windows)]
+    {
+        if let Err(e) = unsafe { crate::r2t::d3d::api() } {
+            return e;
+        }
+        let mut slots = lock(&SESSIONS);
+        if let Some(e) = room_for(&slots, &key) {
+            return e;
+        }
+        match Session::start_sized(name, fps, mode, url, out_size, klv) {
+            Ok(session) => {
+                let sh = &session.shared;
+                let reply = format!(
+                    "OK started mode={} name={} fps={} out={} url={}{}",
+                    sh.mode.as_str(),
+                    sh.name,
+                    sh.fps,
+                    sh.out_size
+                        .map_or("auto".into(), |(w, h)| format!("{w}x{h}")),
+                    sh.url_safe,
+                    if key.is_empty() { String::new() } else { format!(" key={key}") }
+                );
+                remember(&key, sh);
+                slots.push((key, session));
+                reply
+            }
+            Err(e) => e,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn room_for(slots: &[(String, Session)], key: &str) -> Option<String> {
+    if slots.iter().any(|(k, _)| k == key) {
+        Some("ERR_ALREADY_RUNNING".into())
+    } else if slots.len() >= MAX_SESSIONS {
+        Some(format!("ERR_TOO_MANY_SESSIONS {MAX_SESSIONS}"))
+    } else {
+        None
+    }
+}
+
+
 /// Kills ffmpeg without taking locks; for DLL detach.
 pub fn on_unload() {
     #[cfg(windows)]
     job::terminate_all();
 }
 
+fn guarded(f: impl FnOnce() -> String + std::panic::UnwindSafe) -> String {
+    std::panic::catch_unwind(f).unwrap_or_else(|_| "ERR_PANIC".into())
+}
+
+/// `uas:r2t_start [name, fps, url]`: publish mode.
+pub fn r2t_start(name: String, fps: u32, url: String) -> String {
+    guarded(move || start_cmd(name, fps, Mode::Publish, url))
+}
+
+/// `uas:r2t_publish [name, fps, url, width, height]`: publish mode at an
+/// exact output size, area-resampled from the texture.
+pub fn r2t_publish(name: String, fps: u32, url: String, width: u32, height: u32) -> String {
+    guarded(move || start_cmd_sized(name, fps, Mode::Publish, url, Some((width, height)), None))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
