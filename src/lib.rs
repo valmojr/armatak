@@ -10,6 +10,7 @@ mod udp_socket;
 mod video_stream;
 
 mod cot;
+mod klv;
 mod utils;
 
 #[arma]
