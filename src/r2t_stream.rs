@@ -552,6 +552,153 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-g", "30"]));
         assert!(args.iter().all(|a| !a.contains(' ')));
     }
+
+    #[test]
+    fn output_size_downscales_and_stays_even() {
+        assert_eq!(output_size(2048, 2048), (1024, 1024, 2));
+        assert_eq!(output_size(1280, 720), (1280, 720, 1));
+        assert_eq!(output_size(1281, 721), (640, 360, 2));
+        assert_eq!(output_size(513, 255), (512, 254, 1));
+    }
+
+    #[test]
+    fn convert_swaps_rgba_and_averages() {
+        let mut out = Vec::new();
+        let f = frame(4, 2, Layout::Rgba, [10, 20, 30, 0]);
+        assert_eq!(convert(&f, None, &mut out).unwrap(), (4, 2));
+        assert_eq!(&out[..4], &[30, 20, 10, 255]);
+        let mut big = frame(2560, 4, Layout::Bgra, [0, 0, 0, 0]);
+        // One white pixel in each 2x2 block averages to 63.
+        for y in (0..4).step_by(2) {
+            for x in (0..2560).step_by(2) {
+                let p = (y * 2560 + x) * 4;
+                big.data[p..p + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+        assert_eq!(convert(&big, None, &mut out).unwrap(), (1280, 2));
+        assert_eq!(&out[..4], &[63, 63, 63, 255]);
+        assert!(convert(&frame(1, 1, Layout::Bgra, [0; 4]), None, &mut out).is_err());
+    }
+
+    /// A white ellipse centred on a black `w`x`h` frame. It is what a 16:9
+    /// projection draws for a round object when the texture is not 16:9.
+    pub(super) fn ellipse_frame(w: u32, h: u32, rx: f64, ry: f64) -> Frame {
+        let mut f = frame(w, h, Layout::Rgba, [0, 0, 0, 255]);
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let (dx, dy) = ((x as f64 + 0.5 - cx) / rx, (y as f64 + 0.5 - cy) / ry);
+                if dx * dx + dy * dy <= 1.0 {
+                    let p = (y * w as usize + x) * 4;
+                    f.data[p..p + 3].copy_from_slice(&[255, 255, 255]);
+                }
+            }
+        }
+        f
+    }
+
+    /// Width and height of the bright blob in a single-channel image, sub-pixel:
+    /// summed brightness of the centre row and centre column.
+    pub(super) fn blob_extent(px: &[u8], w: usize, h: usize, stride: usize) -> (f64, f64) {
+        let at = |x: usize, y: usize| px[(y * w + x) * stride] as f64 / 255.0;
+        let row: f64 = (0..w).map(|x| at(x, h / 2)).sum();
+        let col: f64 = (0..h).map(|y| at(w / 2, y)).sum();
+        (row, col)
+    }
+
+    #[test]
+    fn publish_size_is_exact_and_validated() {
+        let mut out = Vec::new();
+        // The publish size is constant whatever the source size, up or down,
+        // so a PiP quality change never changes the stream.
+        for (sw, sh) in [
+            (1024, 1024),
+            (512, 512),
+            (256, 256),
+            (2048, 2048),
+            (2048, 1024),
+            (1280, 720),
+            (1024, 512),
+        ] {
+            let (ow, oh) = (1024u32, 576u32);
+            let f = frame(sw, sh, Layout::Bgra, [9, 99, 199, 0]);
+            assert_eq!(
+                convert(&f, Some((1024, 576)), &mut out).unwrap(),
+                (ow, oh),
+                "{sw}x{sh}"
+            );
+            assert_eq!(out.len(), (ow * oh * 4) as usize);
+            // A flat colour stays exact through the weights.
+            assert!(out.chunks(4).all(|p| p == [9, 99, 199, 255]), "{sw}x{sh}");
+        }
+        assert!(validate_out_size(1024, 576).is_ok());
+        assert!(validate_out_size(1920, 1080).is_ok());
+        assert!(validate_out_size(1023, 576).is_err());
+        assert!(validate_out_size(1024, 8).is_err());
+        assert!(validate_out_size(4096, 2304).is_err());
+        assert!(convert(
+            &frame(1, 1, Layout::Bgra, [0; 4]),
+            Some((1024, 576)),
+            &mut out
+        )
+        .is_err());
+        for (src, dst) in [(1024, 576), (576, 1024), (1024, 1024), (7, 3), (3, 7)] {
+            for (_, ws) in axis_weights(src, dst) {
+                assert_eq!(ws.iter().sum::<u32>(), W_ONE, "{src}->{dst}");
+            }
+        }
+    }
+
+    /// A square texture rendered with a 16:9 projection holds a round object as
+    /// an ellipse 1024/576 times taller than wide; publishing it at 1024x576
+    /// must give a circle again. The old path (no target) keeps it stretched.
+    #[test]
+    fn circle_stays_round_at_16_9() {
+        let r = 150.0;
+        let mut out = Vec::new();
+        for (tw, th) in [(1024u32, 1024u32), (2048, 2048), (512, 512), (2048, 1024)] {
+            // Pixels per output pixel on each axis.
+            let (sx, sy) = (tw as f64 / 1024.0, th as f64 / 576.0);
+            let src = ellipse_frame(tw, th, r * sx, r * sy);
+            let (ow, oh) = convert(&src, Some((1024, 576)), &mut out).unwrap();
+            let (bw, bh) = blob_extent(&out, ow as usize, oh as usize, 4);
+            assert_eq!((ow, oh), (1024, 576));
+            let want = 2.0 * r;
+            println!("CIRCLE {tw}x{th} -> {ow}x{oh}: w={bw:.2} h={bh:.2}");
+            assert!((bw - want).abs() < 2.0, "{tw}x{th} w={bw}");
+            assert!((bh - want).abs() < 2.0, "{tw}x{th} h={bh}");
+        }
+        let src = ellipse_frame(1024, 1024, r, r * 1024.0 / 576.0);
+        convert(&src, None, &mut out).unwrap();
+        let (bw, bh) = blob_extent(&out, 1024, 1024, 4);
+        assert!(bh / bw > 1.7, "square output is stretched: {bw}x{bh}");
+    }
+
+    /// Cost of the conversion per frame, release build:
+    /// `cargo test --release --lib convert_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn convert_cost() {
+        let mut out = Vec::new();
+        let cases: [(u32, Option<(u32, u32)>); 5] = [
+            (512, None),
+            (512, Some((1024, 576))),
+            (1024, None),
+            (1024, Some((1024, 576))),
+            (2048, Some((1024, 576))),
+        ];
+        for (edge, target) in cases {
+            let src = ellipse_frame(edge, edge, edge as f64 / 4.0, edge as f64 / 3.0);
+            convert(&src, target, &mut out).unwrap();
+            let n = 30;
+            let t = Instant::now();
+            for _ in 0..n {
+                convert(&src, target, &mut out).unwrap();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("COST {edge}x{edge} -> {target:?}: {ms:.2} ms/frame");
+        }
+    }
     #[test]
     fn mailbox_keeps_only_latest() {
         let m = Mailbox::default();
