@@ -2227,6 +2227,66 @@ fn tick_cmd() -> String {
     }
 }
 
+fn now_utc_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+fn tick_klv_cmd(values: Vec<f64>) -> String {
+    let meta = match FrameMeta::from_tick(&values, now_utc_us()) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        "ERR_UNSUPPORTED_PLATFORM".into()
+    }
+    #[cfg(windows)]
+    {
+        match lock(&SESSIONS).iter_mut().find(|(k, _)| k.is_empty()) {
+            Some((_, session)) => session.tick_with_meta(&engine::RealEngine, Some(meta)),
+            None => "OK idle".into(),
+        }
+    }
+}
+
+/// Parses the arguments of `uas:r2t_publish_klv`.
+fn klv_config(srt_port: u32, transform: &[String], callsign: String, platform: String) -> Result<KlvConfig, String> {
+    let port = u16::try_from(srt_port)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or("ERR_INVALID_SRT_PORT")?;
+    let samples: Vec<f64> = transform
+        .iter()
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| "ERR_INVALID_TRANSFORM".to_string())?;
+    let clean = |s: String| s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(64).collect::<String>();
+    Ok(KlvConfig {
+        srt_port: port,
+        map: MapTransform::from_samples(&samples)?,
+        labels: Labels {
+            callsign: clean(callsign),
+            platform: clean(platform),
+        },
+    })
+}
+
+/// SRT port 0 means video only.
+fn optional_klv(
+    srt_port: u32,
+    transform: &[String],
+    callsign: String,
+    platform: String,
+) -> Result<Option<KlvConfig>, String> {
+    if srt_port == 0 {
+        Ok(None)
+    } else {
+        klv_config(srt_port, transform, callsign, platform).map(Some)
+    }
+}
 
 /// Removes a mirror from every session it might follow.
 #[cfg(windows)]
@@ -2305,6 +2365,38 @@ pub fn r2t_start(name: String, fps: u32, url: String) -> String {
 /// exact output size, area-resampled from the texture.
 pub fn r2t_publish(name: String, fps: u32, url: String, width: u32, height: u32) -> String {
     guarded(move || start_cmd_sized(name, fps, Mode::Publish, url, Some((width, height)), None))
+}
+
+/// `uas:r2t_publish_klv [name, fps, url, width, height, srtPort, transform,
+/// callsign, platform]`: as `uas:r2t_publish`, with KLV. The stream goes to
+/// MediaMTX over SRT on `srtPort` of the URL's host as `publish:<path>`,
+/// and RTSP readers of `url` get the video and a KLV track. `transform` is
+/// the map converter sampled as strings: `[size, lat, lon at (0, 0), at
+/// (size, 0), at (0, size)]`. If SRT is unreachable the video goes out over
+/// RTSP without KLV.
+#[allow(clippy::too_many_arguments)]
+pub fn r2t_publish_klv(
+    name: String,
+    fps: u32,
+    url: String,
+    width: u32,
+    height: u32,
+    srt_port: u32,
+    transform: Vec<String>,
+    callsign: String,
+    platform: String,
+) -> String {
+    guarded(move || match klv_config(srt_port, &transform, callsign, platform) {
+        Ok(klv) => start_cmd_sized(name, fps, Mode::Publish, url, Some((width, height)), Some(klv)),
+        Err(e) => e,
+    })
+}
+
+/// `uas:r2t_tick_klv [values]`: a tick with the metadata of the frame it
+/// copies (see `klv::frame::FrameMeta::from_tick`). Call it in the frame
+/// where `uas:r2t_tick` answered `OK due`.
+pub fn r2t_tick_klv(values: Vec<f64>) -> String {
+    guarded(move || tick_klv_cmd(values))
 }
 
 /// `uas:r2t_diag [name, fps, mode]`: `lock`, `enum` or `copy`, no encoder.
