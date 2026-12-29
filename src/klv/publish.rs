@@ -121,6 +121,131 @@ pub(crate) fn ffmpeg_args(width: u32, height: u32, fps: u32) -> Vec<String> {
     args
 }
 
+/// A frame handed to ffmpeg, waiting for its access unit.
+pub(crate) struct Pending {
+    pub index: u64,
+    pub sent: Instant,
+    pub meta: Option<Arc<FrameMeta>>,
+}
+
+/// Frames in ffmpeg, in hand-off order.
+#[derive(Default)]
+pub(crate) struct PendingQueue {
+    queue: Mutex<VecDeque<Pending>>,
+    next: Mutex<u64>,
+}
+
+impl PendingQueue {
+    /// Records the next frame handed to ffmpeg; call before writing it.
+    pub(crate) fn push(&self, meta: Option<Arc<FrameMeta>>) {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // Never more than a few seconds of frames inside ffmpeg.
+        if q.len() >= 256 {
+            q.pop_front();
+        }
+        q.push_back(Pending {
+            index: *next,
+            sent: Instant::now(),
+            meta,
+        });
+        *next += 1;
+    }
+
+    /// The frame with number `index`; older unmatched frames are dropped.
+    fn take(&self, index: u64) -> Option<Pending> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|p| p.index < index) {
+            q.pop_front();
+        }
+        if q.front().is_some_and(|p| p.index == index) {
+            q.pop_front()
+        } else {
+            None
+        }
+    }
+}
+
+/// One access unit sent.
+pub(crate) struct Delivery {
+    /// The peer answered recently, so the frame counts as delivered.
+    pub alive: bool,
+    pub klv: bool,
+    pub stats: SrtStats,
+}
+
+/// Reads ffmpeg's FLV, pairs and muxes each access unit, sends it over SRT.
+/// Returns at the end of ffmpeg's output, or with the reason the link
+/// failed. `aspect` is the published picture's width over height.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pump(
+    mut stdout: impl Read,
+    mut srt: SrtCaller,
+    queue: &PendingQueue,
+    fps: u32,
+    aspect: f64,
+    map: &MapTransform,
+    labels: &Labels,
+    mut on_delivery: impl FnMut(Delivery),
+) -> Result<(), String> {
+    let origin = Instant::now();
+    let ticks = |t: Instant| t.saturating_duration_since(origin).as_micros() as u64 * 9 / 100;
+    let mut flv = FlvReader::default();
+    let mut mux = TsMuxer::new();
+    let mut ts = Vec::with_capacity(64 * 1024);
+    let mut last_pts = 0u64;
+    let result = loop {
+        let frame = match flv.next_frame(&mut stdout) {
+            Ok(Some(f)) => f,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(format!("ffmpeg output: {e}")),
+        };
+        let index = (frame.timestamp_ms as u64 * fps as u64 + 500) / 1000;
+        let pending = queue.take(index);
+        let now = Instant::now();
+        let pcr_90k = CLOCK_BASE_90K + ticks(now);
+        let sent = pending.as_ref().map_or(now, |p| p.sent);
+        let pts = (CLOCK_BASE_90K + ticks(sent) + PTS_DELAY_90K)
+            .max(pcr_90k + PTS_MIN_LEAD_90K)
+            .max(last_pts + 1);
+        last_pts = pts;
+        let klv = pending
+            .as_ref()
+            .and_then(|p| p.meta.as_ref())
+            .map(|m| st0601::encode(&m.to_uas(map, labels, aspect)));
+        ts.clear();
+        mux.mux(
+            &TsFrame {
+                access_unit: &frame.annex_b,
+                keyframe: frame.keyframe,
+                pts_90k: pts,
+                pcr_27m: pcr_90k * 300,
+                klv: klv.as_deref(),
+            },
+            &mut ts,
+        );
+        if let Err(e) = datagrams(&ts).try_for_each(|d| srt.send(d)) {
+            break Err(format!("SRT send: {e}"));
+        }
+        if let Err(e) = srt.poll() {
+            break Err(format!("SRT: {e}"));
+        }
+        if srt.silent_for() > SRT_SILENT {
+            break Err(format!(
+                "SRT peer silent for {:.1} s",
+                srt.silent_for().as_secs_f64()
+            ));
+        }
+        on_delivery(Delivery {
+            alive: srt.silent_for() < SRT_ALIVE,
+            klv: klv.is_some(),
+            stats: srt.stats(),
+        });
+    };
+    srt.close();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +268,18 @@ mod tests {
         assert_eq!(srt_target("rtsp://:8554/x", 8890), None);
     }
 
+    #[test]
+    fn pending_queue_pairs_by_index_and_drops_older() {
+        let q = PendingQueue::default();
+        for _ in 0..4 {
+            q.push(None);
+        }
+        assert_eq!(q.take(1).map(|p| p.index), Some(1));
+        // 0 was skipped by ffmpeg: dropped, never matched.
+        assert!(q.take(0).is_none());
+        assert_eq!(q.take(3).map(|p| p.index), Some(3));
+        assert!(q.take(3).is_none());
+    }
 
     #[test]
     fn ffmpeg_args_encode_to_flv_at_a_constant_rate() {
