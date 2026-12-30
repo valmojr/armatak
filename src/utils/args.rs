@@ -126,6 +126,9 @@ mod tests {
         assert_eq!(pair(r#""info","x"]"#), Err(FromArmaError::MissingBracket(true)));
         assert_eq!(pair(r#"["info","x""#), Err(FromArmaError::MissingBracket(false)));
         assert_eq!(pair(r#"["info"]"#), Err(FromArmaError::InvalidLength { expected: 2, actual: 1 }));
+        // Nothing after the last comma is no element, as in arma-rs.
+        assert_eq!(pair("[]"), Err(FromArmaError::InvalidLength { expected: 2, actual: 0 }));
+        assert_eq!(pair(r#"["a","b", ]"#).unwrap(), ("a".to_string(), "b".to_string()));
         assert_eq!(pair(r#"["a","b","c"]"#), Err(FromArmaError::InvalidLength { expected: 2, actual: 3 }));
         assert!(<(String, i32)>::from_arma_args(r#"["a",x]"#.to_string()).is_err());
         assert!(<(i32, String)>::from_arma_args(r#"[tru,"a"]"#.to_string()).is_err());
