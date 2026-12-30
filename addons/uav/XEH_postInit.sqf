@@ -35,3 +35,5 @@ GVAR(camEndedEH) = -1;
 GVAR(camMPEndedEH) = -1;
 GVAR(camKilledEH) = -1;
 GVAR(camRespawnEH) = -1;
+GVAR(camDisplay) = displayNull;
+GVAR(camUnloadEH) = -1;

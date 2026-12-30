@@ -144,6 +144,14 @@ GVAR(camEndedEH) = addMissionEventHandler ["Ended", {["Mission ended"] call FUNC
 GVAR(camMPEndedEH) = addMissionEventHandler ["MPEnded", {["Mission ended"] call FUNC(stopCameraStream)}];
 GVAR(camKilledEH) = player addEventHandler ["Killed", {["Player killed"] call FUNC(stopCameraStream)}];
 GVAR(camRespawnEH) = player addEventHandler ["Respawn", {["Player respawned"] call FUNC(stopCameraStream)}];
+// Leaving the mission any other way (menu, editor, restart, disconnect) closes
+// the mission display; pause, map and minimizing do not.
+GVAR(camDisplay) = findDisplay 46;
+GVAR(camUnloadEH) = if (isNull GVAR(camDisplay)) then {-1} else {
+    GVAR(camDisplay) displayAddEventHandler ["Unload", {
+        with missionNamespace do {["Mission closed", true] call FUNC(stopCameraStream)};
+    }]
+};
 
 private _paths = _layout apply {format ["%1 %2", _x select 0, ([_x select 3] call FUNC(videoUrlInfo)) select 3]};
 if (_hasTurret) then {_paths pushBack format ["seat camera %1", _displayUrl]};

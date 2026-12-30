@@ -5,13 +5,14 @@
  * and more than once.
  *
  * Arguments:
- * 0: Reason shown to the player, "" for none <STRING>
+ * 0: Reason shown to the player and logged, "" for none <STRING>
+ * 1: Only log the reason <BOOL> (default: false)
  *
  * Return Value:
  * None
  */
 
-params [["_reason", "", [""]]];
+params [["_reason", "", [""]], ["_quiet", false, [false]]];
 
 if (GVAR(camFrameEH) >= 0) then {
     removeMissionEventHandler ["EachFrame", GVAR(camFrameEH)];
@@ -25,6 +26,11 @@ if (GVAR(camMPEndedEH) >= 0) then {
     removeMissionEventHandler ["MPEnded", GVAR(camMPEndedEH)];
     GVAR(camMPEndedEH) = -1;
 };
+if (GVAR(camUnloadEH) >= 0) then {
+    GVAR(camDisplay) displayRemoveEventHandler ["Unload", GVAR(camUnloadEH)];
+    GVAR(camUnloadEH) = -1;
+};
+GVAR(camDisplay) = displayNull;
 if (!isNull GVAR(camUnit)) then {
     if (GVAR(camKilledEH) >= 0) then {
         GVAR(camUnit) removeEventHandler ["Killed", GVAR(camKilledEH)];
@@ -56,7 +62,7 @@ GVAR(camMirror) = false;
 if (GVAR(camActive)) then {
     private _reply = ("armatak" callExtension ["uas:r2t_stop", []]) select 0;
     "armatak" callExtension ["log", [["info", format ["UAV camera stream stopped (%1): %2", [_reason, "restart"] select (_reason isEqualTo ""), _reply]]]];
-    if (_reason isNotEqualTo "") then {
+    if (_reason isNotEqualTo "" && {!_quiet}) then {
         [_reason, "warning", "UAS Video"] call EFUNC(main,notify);
     };
 };
