@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use chrono::{Duration, SecondsFormat, Utc};
 
 pub struct DeleteCoTPayload {
@@ -12,7 +13,7 @@ pub struct DeleteCoTPayload {
 impl FromArma for DeleteCoTPayload {
     fn from_arma(data: String) -> Result<DeleteCoTPayload, FromArmaError> {
         let (target_uid, target_type, point_lat, point_lon, point_hae) =
-            <(String, String, f64, f64, f32)>::from_arma(data)?;
+            <(String, String, f64, f64, f32)>::from_arma_args(data)?;
         Ok(Self {
             target_uid,
             target_type,

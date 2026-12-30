@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 use super::cot::CursorOverTime;
 
@@ -24,7 +25,7 @@ impl FromArma for ReportMarkerCoTPayload {
             contact_callsign,
             stale_seconds,
             remarks,
-        ) = <(String, String, f64, f64, f32, String, i64, String)>::from_arma(data)?;
+        ) = <(String, String, f64, f64, f32, String, i64, String)>::from_arma_args(data)?;
 
         Ok(Self {
             uuid,

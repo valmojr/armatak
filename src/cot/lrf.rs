@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use chrono::{SecondsFormat, Utc};
 
 pub struct LaserRangeFinderPayload {
@@ -11,7 +12,7 @@ pub struct LaserRangeFinderPayload {
 impl FromArma for LaserRangeFinderPayload {
     fn from_arma(data: String) -> Result<LaserRangeFinderPayload, FromArmaError> {
         let (uid, distance_meters, azimuth_degrees, elevation_degrees) =
-            <(String, f64, f64, f64)>::from_arma(data)?;
+            <(String, f64, f64, f64)>::from_arma_args(data)?;
         Ok(Self {
             uid,
             distance_meters,

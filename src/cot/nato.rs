@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 use super::cot::CursorOverTime;
 
@@ -26,7 +27,7 @@ impl FromArma for MarkerCoTPayload {
             track_course,
             track_speed,
             video_url,
-        )) = <(String, String, f64, f64, f32, String, i32, f32, String)>::from_arma(data.clone())
+        )) = <(String, String, f64, f64, f32, String, i32, f32, String)>::from_arma_args(data.clone())
         {
             return Ok(Self {
                 uuid,
@@ -54,7 +55,7 @@ impl FromArma for MarkerCoTPayload {
             contact_callsign,
             track_course,
             track_speed,
-        ) = <(String, String, f64, f64, f32, String, i32, f32)>::from_arma(data)?;
+        ) = <(String, String, f64, f64, f32, String, i32, f32)>::from_arma_args(data)?;
         Ok(Self {
             uuid,
             r#type,

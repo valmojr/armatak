@@ -1,5 +1,6 @@
 use super::cot::CursorOverTime;
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 pub struct EudCoTPayload {
     pub uuid: String,
@@ -25,7 +26,7 @@ impl FromArma for EudCoTPayload {
             group_role,
             track_course,
             track_speed,
-        ) = <(String, f64, f64, f32, String, String, String, i32, f32)>::from_arma(data)?;
+        ) = <(String, f64, f64, f32, String, String, String, i32, f32)>::from_arma_args(data)?;
         Ok(Self {
             uuid,
             point_lat,

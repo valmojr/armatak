@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -45,7 +46,7 @@ impl FromArma for RoutePayload {
             String,
             String,
             i32,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             uuid,

@@ -1,5 +1,6 @@
 use super::video::video_detail_xml;
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use chrono::{Duration, SecondsFormat, Utc};
 
 fn escape_xml(value: &str) -> String {
@@ -89,7 +90,7 @@ impl FromArma for UasPlatformCoTPayload {
             String,
             i32,
             String,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             uid,
@@ -202,7 +203,7 @@ pub struct UasVideoCoTPayload {
 
 impl FromArma for UasVideoCoTPayload {
     fn from_arma(data: String) -> Result<UasVideoCoTPayload, FromArmaError> {
-        let (uid, callsign, video_url) = <(String, String, String)>::from_arma(data)?;
+        let (uid, callsign, video_url) = <(String, String, String)>::from_arma_args(data)?;
         Ok(Self {
             uid,
             callsign,
@@ -276,7 +277,7 @@ pub struct UasSensorCoTPayload {
 impl FromArma for UasSensorCoTPayload {
     fn from_arma(data: String) -> Result<UasSensorCoTPayload, FromArmaError> {
         let (uid, video_uid, callsign, point_lat, point_lon, point_hae, azimuth, fov, range) =
-            <(String, String, String, f64, f64, f32, i32, i32, i32)>::from_arma(data)?;
+            <(String, String, String, f64, f64, f32, i32, i32, i32)>::from_arma_args(data)?;
         Ok(Self {
             uid,
             video_uid,

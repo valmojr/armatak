@@ -1,5 +1,6 @@
 use super::cot::CursorOverTime;
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 pub struct ExternalPositionPayload {
     pub uuid: String,
@@ -23,7 +24,7 @@ impl FromArma for ExternalPositionPayload {
             track_course,
             track_speed,
             remarker,
-        ) = <(String, f64, f64, f32, String, i32, f32, String)>::from_arma(data)?;
+        ) = <(String, f64, f64, f32, String, i32, f32, String)>::from_arma_args(data)?;
         Ok(Self {
             uuid,
             point_lat,

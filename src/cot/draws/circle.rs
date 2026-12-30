@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 pub struct CircleCoTPayload {
     pub uuid: String,
@@ -26,7 +27,7 @@ impl FromArma for CircleCoTPayload {
             callsign,
             creator_uid,
             creator_callsign,
-        ) = <(String, f64, f64, f32, f64, f64, f32, String, String, String)>::from_arma(data)?;
+        ) = <(String, f64, f64, f32, f64, f64, f32, String, String, String)>::from_arma_args(data)?;
 
         Ok(Self {
             uuid,

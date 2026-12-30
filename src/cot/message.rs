@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use chrono::{Duration, SecondsFormat, Utc};
 use uuid::Uuid;
 
@@ -15,7 +16,7 @@ pub struct MessagePayload {
 impl FromArma for MessagePayload {
     fn from_arma(data: String) -> Result<Self, FromArmaError> {
         let (sender_callsign, chatroom, message_text, point_lat, point_lon, point_hae, sender_uid) =
-            <(String, String, String, f64, f64, f32, String)>::from_arma(data)?;
+            <(String, String, String, f64, f64, f32, String)>::from_arma_args(data)?;
 
         Ok(Self {
             sender_callsign,

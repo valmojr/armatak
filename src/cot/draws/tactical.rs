@@ -26,6 +26,7 @@
 //! neutral green, unknown yellow. Anticipated (planned) graphics are dashed.
 
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 /// How a graphic is sent, decided from the SIDC and the number of points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,7 @@ impl FromArma for TacticalGraphicPayload {
             String,
             f64,
             f64,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
         Ok(Self {
             uuid,
             sidc,

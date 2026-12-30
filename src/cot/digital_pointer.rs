@@ -1,5 +1,6 @@
 use super::cot::CursorOverTime;
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 pub struct DigitalPointerPayload {
     pub link_uid: String,
@@ -12,7 +13,7 @@ pub struct DigitalPointerPayload {
 impl FromArma for DigitalPointerPayload {
     fn from_arma(data: String) -> Result<DigitalPointerPayload, FromArmaError> {
         let (link_uid, contact_callsign, point_lat, point_lon, point_hae) =
-            <(String, String, f64, f64, f32)>::from_arma(data)?;
+            <(String, String, f64, f64, f32)>::from_arma_args(data)?;
         Ok(Self {
             link_uid,
             contact_callsign,

@@ -3,6 +3,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 use uuid::Uuid;
 
 use super::constants::{AUTOPILOT_COMPONENT_ID, CAMERA_COMPONENT_ID, MAV_TYPE_CAMERA};
@@ -37,7 +38,7 @@ impl FromArma for ObservationSample {
                 Vec<f64>,
                 Vec<f64>,
                 Vec<f64>,
-            )>::from_arma(data)?;
+            )>::from_arma_args(data)?;
         let uuid = Uuid::parse_str(&uuid).map_err(|_| invalid_sample())?;
         if version != 1
             || uuid.is_nil()

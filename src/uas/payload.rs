@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError, Value};
+use crate::utils::args::FromArmaArgs;
 
 pub struct UasTelemetryPayload {
     pub address: String,
@@ -156,7 +157,7 @@ impl FromArma for UasTelemetryPayload {
             f32,
             f32,
             i32,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             address,
@@ -246,7 +247,7 @@ impl FromArma for UasSystemPayload {
             f32,
             i32,
             i32,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             address,

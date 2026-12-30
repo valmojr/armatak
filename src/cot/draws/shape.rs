@@ -1,4 +1,5 @@
 use arma_rs::{FromArma, FromArmaError};
+use crate::utils::args::FromArmaArgs;
 
 #[derive(Clone)]
 struct DrawPoint {
@@ -73,7 +74,7 @@ impl FromArma for DrawEllipsePayload {
             i32,
             f64,
             String,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             uuid,
@@ -126,7 +127,7 @@ impl FromArma for DrawLinksPayload {
             String,
             bool,
             String,
-        )>::from_arma(data)?;
+        )>::from_arma_args(data)?;
 
         Ok(Self {
             uuid,
