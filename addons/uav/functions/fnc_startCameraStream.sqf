@@ -146,9 +146,10 @@ GVAR(camKilledEH) = player addEventHandler ["Killed", {["Player killed"] call FU
 GVAR(camRespawnEH) = player addEventHandler ["Respawn", {["Player respawned"] call FUNC(stopCameraStream)}];
 // Leaving the mission any other way (menu, editor, restart, disconnect) closes
 // the mission display; pause, map and minimizing do not.
-GVAR(camDisplay) = findDisplay 46;
-GVAR(camUnloadEH) = if (isNull GVAR(camDisplay)) then {-1} else {
-    GVAR(camDisplay) displayAddEventHandler ["Unload", {
+// Only the handler id is kept: a display cannot be stored in missionNamespace.
+private _display = findDisplay 46;
+GVAR(camUnloadEH) = if (isNull _display) then {-1} else {
+    _display displayAddEventHandler ["Unload", {
         with missionNamespace do {["Mission closed", true] call FUNC(stopCameraStream)};
     }]
 };

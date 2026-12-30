@@ -27,10 +27,11 @@ if (GVAR(camMPEndedEH) >= 0) then {
     GVAR(camMPEndedEH) = -1;
 };
 if (GVAR(camUnloadEH) >= 0) then {
-    GVAR(camDisplay) displayRemoveEventHandler ["Unload", GVAR(camUnloadEH)];
+    // A null display (already closed) ignores the removal.
+    private _display = findDisplay 46;
+    _display displayRemoveEventHandler ["Unload", GVAR(camUnloadEH)];
     GVAR(camUnloadEH) = -1;
 };
-GVAR(camDisplay) = displayNull;
 if (!isNull GVAR(camUnit)) then {
     if (GVAR(camKilledEH) >= 0) then {
         GVAR(camUnit) removeEventHandler ["Killed", GVAR(camKilledEH)];
