@@ -135,6 +135,12 @@ mod tests {
     /// AVCDecoderConfigurationRecord with 4-byte lengths, one SPS, one PPS.
     const CONFIG: [u8; 15] = [1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0xAA, 1, 0, 2, 0x68, 0xBB];
 
+    /// Every test reads through `dyn Read`, so one instantiation of
+    /// `next_frame` takes every path.
+    fn next(flv: &mut FlvReader, mut r: &mut dyn Read) -> io::Result<Option<EncodedFrame>> {
+        flv.next_frame(&mut r)
+    }
+
     /// A keyframe gets the delimiter, the SPS and PPS of the configuration,
     /// then its own NAL units, its delimiter dropped; the fourth timestamp
     /// byte is the high one; audio is skipped.
@@ -152,18 +158,18 @@ mod tests {
         ]);
         let mut r = &bytes[..];
         let mut flv = FlvReader::default();
-        let first = flv.next_frame(&mut r).unwrap().unwrap();
+        let first = next(&mut flv, &mut r).unwrap().unwrap();
         assert!(first.keyframe);
         assert_eq!(first.timestamp_ms, 0x0100_0010);
         assert_eq!(
             first.annex_b,
             [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB, 0, 0, 0, 1, 0x65, 0xCC]
         );
-        let second = flv.next_frame(&mut r).unwrap().unwrap();
+        let second = next(&mut flv, &mut r).unwrap().unwrap();
         assert!(!second.keyframe);
         assert_eq!(second.timestamp_ms, 33);
         assert_eq!(second.annex_b, [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41]);
-        assert!(flv.next_frame(&mut r).unwrap().is_none());
+        assert!(next(&mut flv, &mut r).unwrap().is_none());
     }
 
     /// A configuration cut anywhere is an error, not a panic.
@@ -175,7 +181,7 @@ mod tests {
             assert!(flv.read_config(&CONFIG[..cut]).is_err(), "cut at {cut}");
         }
         let not_flv = b"FLX\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00";
-        assert!(FlvReader::default().next_frame(&mut &not_flv[..]).is_err());
+        assert!(next(&mut FlvReader::default(), &mut &not_flv[..]).is_err());
     }
 
     /// An end-of-sequence tag (AVC packet type 2) is skipped.
@@ -183,7 +189,7 @@ mod tests {
     fn end_of_sequence_tags_are_skipped() {
         let inter = [0x27, 1, 0, 0, 0, 0, 0, 0, 1, 0x41];
         let bytes = stream(&[tag(9, 10, &[0x17, 2, 0, 0, 0]), tag(9, 20, &inter)]);
-        let frame = FlvReader::default().next_frame(&mut &bytes[..]).unwrap().unwrap();
+        let frame = next(&mut FlvReader::default(), &mut &bytes[..]).unwrap().unwrap();
         assert_eq!(frame.timestamp_ms, 20);
         assert_eq!(frame.annex_b, [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41]);
     }
@@ -204,7 +210,7 @@ mod tests {
             }
         }
         let mut r = Broken(stream(&[]));
-        let e = FlvReader::default().next_frame(&mut r).err().expect("error");
+        let e = next(&mut FlvReader::default(), &mut r).err().expect("error");
         assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
     }
 }

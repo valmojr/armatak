@@ -423,7 +423,7 @@ mod tests {
         ] {
             assert!(ObservationSample::from_arma(bad).is_err());
         }
-        assert!(optional_array::<1>(vec![f64::NAN]).is_err());
+        assert!(optional_array::<3>(vec![0.0, f64::NAN, 0.0]).is_err());
     }
 
     #[test]
@@ -623,10 +623,9 @@ mod tests {
         assert_eq!(start_observation("127.0.0.1:0".into(), "[::1]:9".into()), "INVALID_PEER");
         // The port is held by `peer`.
         assert_eq!(start_observation(peer_addr.clone(), peer_addr.clone()), "BIND_FAILED");
-        if cfg!(target_os = "linux") {
-            // Link-local without an interface cannot be connected to.
-            assert_eq!(start_observation("[::]:0".into(), "[fe80::1]:9".into()), "SOCKET_SETUP_FAILED");
-        }
+        // Link-local without an interface cannot be connected to.
+        #[cfg(target_os = "linux")]
+        assert_eq!(start_observation("[::]:0".into(), "[fe80::1]:9".into()), "SOCKET_SETUP_FAILED");
         assert_eq!(stop_observation(), "OK");
         assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
         assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr.clone()), "OK");

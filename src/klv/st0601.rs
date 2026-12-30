@@ -521,9 +521,7 @@ mod tests {
     #[test]
     fn far_corners_send_only_full_corners() {
         let mut meta = full_metadata();
-        if let Some(c) = meta.corners.as_mut() {
-            c[2] = LatLon { lat_deg: 39.7, lon_deg: 25.3 };
-        }
+        meta.corners.as_mut().unwrap()[2] = LatLon { lat_deg: 39.7, lon_deg: 25.3 };
         let tags: Vec<u8> = parse(&encode(&meta)).iter().map(|(t, _)| *t).collect();
         assert!((26..=33).all(|t| !tags.contains(&t)), "{tags:?}");
         assert!((82..=89).all(|t| tags.contains(&t)), "{tags:?}");
