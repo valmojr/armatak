@@ -139,8 +139,8 @@ Staging and resolve textures are created only when size, format or sample count 
 **Ticks stopping.** If no tick arrives for 3 s (the handler was removed, the mission ended, or the single-player game is paused):
 - **Publish mode:** the status shows `state=paused_no_ticks`, and the encoder keeps re-sending the last frame (counted in `keepalive`) for up to 5 minutes, so viewers stay connected through a pause. After that the state is `stalled_no_ticks` and ffmpeg is stopped (`ffmpeg=stopped_no_ticks`).
 - **Other modes:** `stalled_no_ticks` at once.
-- **What still stops at once:** `uas:r2t_stop` (the mod calls it on disconnect, death and mission end) and process exit, through the kill-on-close job.
-- **Leaving the mission without `Ended`:** the last frame is held for those 5 minutes.
+- **What still stops at once:** `uas:r2t_stop` (the mod calls it on disconnect, death and mission end, and when the mission display closes) and process exit, through the kill-on-close job.
+- **Leaving the mission:** the mod stops the stream on `Ended`, `MPEnded` and when display 46 unloads, and again at the next mission start. Only a stream that escaped all of those holds its last frame for the 5 minutes.
 - Video starts again when frames return.
 
 **Encoding.** Conversion happens on the encoder thread, outside the lock: RGBA or BGRA to BGRA, box-downscaled by an integer factor to fit 1280 px, with even edges, so a 2048x2048 R2T becomes 1024x1024. A one-frame mailbox links the tick and the encoder. A frame that replaces an unsent one counts as `dropped`, so a slow encoder never queues frames or blocks the game.
@@ -228,13 +228,13 @@ The mod publishes the turret camera of the UAV the player is connected to. There
   - It stops any previous session, including one started by a pasted script.
   - It calls `uas:r2t_publish ["armatakuas", 15, url, 1024, 576]`.
   - It creates a `camera` with `cameraEffect ["Internal", "Back", "armatakuas"]`.
-  - It adds one `EachFrame` handler, the `Ended` and `MPEnded` mission handlers and the player's `Killed` and `Respawn` handlers.
+  - It adds one `EachFrame` handler, the `Ended` and `MPEnded` mission handlers and the player's `Killed` and `Respawn` handlers. It also adds an `Unload` handler on display 46, which closes when the mission is left from the menu, the editor preview is closed, the mission is restarted or the client is disconnected. Pause, map and minimizing do not close it. On `Unload` the stream stops at once and `UAV camera stream stopped (Mission closed)` is logged, with no notification.
 - `fnc_cameraStreamFrame` is the `EachFrame` handler and the only caller of `uas:r2t_tick`. Each frame it does the following:
   - It stops the stream if the UAV is gone or dead, if the player is dead or if the connected UAV changed.
   - It keeps a 2x2 pixel `RscPicture` showing the texture in the bottom-left corner of displays 46 (mission), 12 (map), 160 (UAV terminal) and 49 (pause menu) when they exist, and recreates a control whose display went away and came back.
   - It moves the camera, then ticks.
-- `fnc_stopCameraStream` is idempotent. It removes the five handlers, deletes the controls, terminates and destroys the camera and calls `uas:r2t_stop`. `fnc_stopMavlinkBroadcast` calls it, so the existing disconnect paths (EUD disconnected, socket errors) also stop the stream.
-- If the mission is left without `Ended`, the ticks stop, the extension reports `stalled_no_ticks` after 3 s and stops ffmpeg; the next start calls `uas:r2t_stop` first.
+- `fnc_stopCameraStream` is idempotent. It removes the six handlers, deletes the controls, terminates and destroys the camera and calls `uas:r2t_stop`. `fnc_stopMavlinkBroadcast` calls it, so the existing disconnect paths (EUD disconnected, socket errors) also stop the stream.
+- Each mission start calls `uas:r2t_stop` in the postInit as a safety net, and logs `UAV camera stream left from the previous mission stopped` only when a stream was still running. A stream that escaped both `Unload` and `Ended` would otherwise hold its last frame for 5 minutes (see Ticks stopping).
 - Nothing depends on the UAV terminal or on `avterminalpip`.
 
 **Pose and zoom: the feed is the engine's view of one source.** The rule is that the feed shows what the player would see in that UAV's driver or turret view: the same position, direction, up vector and zoom. Nothing is offset or reframed, for any UAV model.
