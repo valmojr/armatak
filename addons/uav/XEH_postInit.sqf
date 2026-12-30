@@ -37,3 +37,10 @@ GVAR(camKilledEH) = -1;
 GVAR(camRespawnEH) = -1;
 GVAR(camDisplay) = displayNull;
 GVAR(camUnloadEH) = -1;
+
+// A stream left over from the previous mission stops now. Nothing is logged
+// when none runs or the extension lacks the command.
+private _leftover = ("armatak" callExtension ["uas:r2t_stop", []]) select 0;
+if ((_leftover find "OK") isEqualTo 0 && {_leftover isNotEqualTo "OK not_running"}) then {
+    "armatak" callExtension ["log", [["info", format ["UAV camera stream left from the previous mission stopped: %1", _leftover]]]];
+};
