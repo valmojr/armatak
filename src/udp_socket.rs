@@ -289,3 +289,17 @@ pub fn stop(ctx: Context) -> &'static str {
 
     "Stopping UDP Client"
 }
+
+/// Stops every UDP client without a callback, for leaving the mission;
+/// true if one was running.
+pub(crate) fn release() -> bool {
+    let mut released = false;
+    for slot in [&*UDP_CLIENT, &*LRF_CLIENT, &*COT_CLIENT] {
+        if let Some(client) = slot.lock().ok().and_then(|mut client| client.take()) {
+            info!("Releasing UDP client for {}", client.address);
+            client.stop();
+            released = true;
+        }
+    }
+    released
+}

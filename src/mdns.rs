@@ -227,3 +227,15 @@ pub fn stop(ctx: Context) -> &'static str {
         "no mdns advertisement running"
     }
 }
+
+/// Stops the advertisement without a callback, for leaving the mission;
+/// true if one was running.
+pub(crate) fn release() -> bool {
+    match MDNS_CTRL.lock().ok().and_then(|mut lock| lock.take()) {
+        Some(tx) => {
+            let _ = tx.send(());
+            true
+        }
+        None => false,
+    }
+}

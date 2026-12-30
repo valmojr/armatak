@@ -153,8 +153,13 @@ pub fn stop_observation() -> &'static str {
 }
 
 fn stop_observation_inner() -> &'static str {
-    OBSERVATION.lock().unwrap().take();
+    release();
     "OK"
+}
+
+/// Ends the session, if any; true if one was running.
+pub(crate) fn release() -> bool {
+    OBSERVATION.lock().unwrap().take().is_some()
 }
 
 pub fn send_observation(sample: ObservationSample) -> &'static str {
@@ -630,9 +635,14 @@ mod tests {
         assert_eq!(stop_observation(), "OK");
         assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
         assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr.clone()), "OK");
-        assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr), "ALREADY_STARTED");
+        assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr.clone()), "ALREADY_STARTED");
         assert_eq!(send_observation(sample(SAMPLE)), "OK");
         assert_eq!(stop_observation(), "OK");
+        assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
+        // Leaving the mission releases a session left running, once.
+        assert_eq!(start_observation("127.0.0.1:0".into(), peer_addr), "OK");
+        assert!(release());
+        assert!(!release());
         assert_eq!(send_observation(sample(SAMPLE)), "NOT_STARTED");
     }
 }

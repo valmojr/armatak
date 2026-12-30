@@ -69,6 +69,7 @@ pub fn init() -> Extension {
                 .command("start_observation", uas::start_observation)
                 .command("send_observation", uas::send_observation)
                 .command("stop_observation", uas::stop_observation)
+                .command("leave_mission", uas::leave_mission)
                 .command("stop_endpoint", uas::stop_endpoint)
                 .command("send_uas_telemetry", uas::send_uas_telemetry)
                 .command("send_uas_system", uas::send_uas_system),

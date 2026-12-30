@@ -21,6 +21,30 @@ pub use send::{send_uas_system, send_uas_telemetry};
 
 pub use observation::{send_observation, start_observation, stop_observation};
 
+/// `uas:leave_mission`: stops what the mission set up for the EUD (the UDP
+/// clients, the mDNS advertisement, the MAVLink endpoint and the observation
+/// session) without callbacks and without waiting for any thread. The TAK TCP
+/// link and the video are left alone. Replies `OK not_running` or
+/// `OK released <what ran>`.
+pub fn leave_mission() -> String {
+    guarded("leave_mission", || {
+        let released: Vec<&str> = [
+            ("udp", crate::udp_socket::release()),
+            ("mdns", crate::mdns::release()),
+            ("endpoint", endpoint::release()),
+            ("observation", observation::release()),
+        ]
+        .into_iter()
+        .filter_map(|(name, ran)| ran.then_some(name))
+        .collect();
+        if released.is_empty() {
+            "OK not_running".into()
+        } else {
+            format!("OK released {}", released.join(","))
+        }
+    })
+}
+
 /// Runs a `uas:` command and turns a panic into the reply `ERR_PANIC`: a
 /// panic must never unwind into the game, which would close it.
 pub(crate) fn guarded<R: From<&'static str>>(command: &str, f: impl FnOnce() -> R) -> R {
