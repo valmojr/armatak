@@ -41,7 +41,22 @@ fn stop_endpoint_internal() {
     }
 }
 
+/// Stops the endpoint without waiting for its listener, which ends within
+/// its 500 ms read timeout; true if one was running.
+pub(crate) fn release() -> bool {
+    let Some(endpoint) = MAVLINK_ENDPOINT.lock().ok().and_then(|mut endpoint| endpoint.take()) else {
+        return false;
+    };
+    endpoint.running.store(false, Ordering::Relaxed);
+    info!("Releasing MAVLink UDP endpoint on 0.0.0.0:{}", endpoint.bind_port);
+    true
+}
+
 pub fn start_endpoint(ctx: Context, bind_port: i32) -> &'static str {
+    super::guarded("start_endpoint", || start_endpoint_inner(ctx, bind_port))
+}
+
+fn start_endpoint_inner(ctx: Context, bind_port: i32) -> &'static str {
     let bind_port = bind_port.clamp(1, 65535) as u16;
 
     stop_endpoint_internal();
@@ -155,6 +170,8 @@ pub fn start_endpoint(ctx: Context, bind_port: i32) -> &'static str {
 }
 
 pub fn stop_endpoint(_ctx: Context) -> &'static str {
-    stop_endpoint_internal();
-    "Stopped MAVLink UDP endpoint"
+    super::guarded("stop_endpoint", || {
+        stop_endpoint_internal();
+        "Stopped MAVLink UDP endpoint"
+    })
 }

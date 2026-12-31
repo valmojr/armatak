@@ -1,7 +1,7 @@
 use arma_rs::Context;
 use lazy_static::lazy_static;
 use log::info;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread;
@@ -127,7 +127,9 @@ pub fn start_stream(
         &rtsp_url,
     ]);
 
-    spawn_ffmpeg_with_args(cmd, stop_rx, status_tx, format!("RTSP {}", rtsp_url));
+    // FFmpeg diagnostics can contain its complete output URL, including credentials.
+    cmd.stderr(Stdio::null());
+    spawn_ffmpeg_with_args(cmd, stop_rx, status_tx, "RTSP publisher".into());
 
     if let Ok(mut lock) = STREAM_CTRL.lock() {
         *lock = Some(stop_tx);

@@ -1,6 +1,8 @@
 use arma_rs::{arma, Extension, Group};
 use rustls::crypto::aws_lc_rs;
 mod mdns;
+mod r2t;
+mod r2t_stream;
 mod structs;
 mod tcp;
 mod tests;
@@ -9,6 +11,7 @@ mod udp_socket;
 mod video_stream;
 
 mod cot;
+mod klv;
 mod utils;
 
 #[arma]
@@ -45,6 +48,28 @@ pub fn init() -> Extension {
             "uas",
             Group::new()
                 .command("start_endpoint", uas::start_endpoint)
+                .command("lan_ip", utils::address::lan_ip)
+                .command("r2t_list", r2t::r2t_list)
+                .command("r2t_read", r2t::r2t_read)
+                .command("r2t_start", r2t_stream::r2t_start)
+                .command("r2t_publish", r2t_stream::r2t_publish)
+                .command("r2t_publish_klv", r2t_stream::r2t_publish_klv)
+                .command("r2t_diag", r2t_stream::r2t_diag)
+                .command("r2t_tick", r2t_stream::r2t_tick)
+                .command("r2t_tick_klv", r2t_stream::r2t_tick_klv)
+                .command("r2t_status", r2t_stream::r2t_status)
+                .command("r2t_stop", r2t_stream::r2t_stop)
+                .command("r2t_cam_publish", r2t_stream::r2t_cam_publish)
+                .command("r2t_cam_mirror", r2t_stream::r2t_cam_mirror)
+                .command("r2t_cam_follow", r2t_stream::r2t_cam_follow)
+                .command("r2t_cam_tick", r2t_stream::r2t_cam_tick)
+                .command("r2t_cam_capture", r2t_stream::r2t_cam_capture)
+                .command("r2t_cam_status", r2t_stream::r2t_cam_status)
+                .command("r2t_cam_stop", r2t_stream::r2t_cam_stop)
+                .command("start_observation", uas::start_observation)
+                .command("send_observation", uas::send_observation)
+                .command("stop_observation", uas::stop_observation)
+                .command("leave_mission", uas::leave_mission)
                 .command("stop_endpoint", uas::stop_endpoint)
                 .command("send_uas_telemetry", uas::send_uas_telemetry)
                 .command("send_uas_system", uas::send_uas_system),
@@ -101,7 +126,8 @@ pub fn init() -> Extension {
                         .command("rectangle", tcp::draw::send_rectangle_cot)
                         .command("free", tcp::draw::send_freedraw_cot)
                         .command("vector", tcp::draw::send_vectordraw_cot)
-                        .command("route", tcp::draw::send_route_cot),
+                        .command("route", tcp::draw::send_route_cot)
+                        .command("tactical", tcp::draw::send_tactical_cot),
                 ),
         )
         .group(
@@ -111,4 +137,19 @@ pub fn init() -> Extension {
                 .command("stop", video_stream::stop_stream),
         )
         .finish()
+}
+
+/// Kills a running R2T ffmpeg publisher when the DLL is unloaded.
+#[cfg(windows)]
+#[no_mangle]
+extern "system" fn DllMain(
+    _module: *mut std::ffi::c_void,
+    reason: u32,
+    _reserved: *mut std::ffi::c_void,
+) -> i32 {
+    const DLL_PROCESS_DETACH: u32 = 0;
+    if reason == DLL_PROCESS_DETACH {
+        r2t_stream::on_unload();
+    }
+    1
 }

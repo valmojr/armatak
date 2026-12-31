@@ -43,9 +43,7 @@ if (_cameraDir isEqualTo [] && {_cameraMode isNotEqualTo "fpv"}) then {
     };
 
     {
-        if !(_x in _candidateTurrets) then {
-            _candidateTurrets pushBack _x;
-        };
+        _candidateTurrets pushBackUnique _x;
     } forEach (allTurrets _drone);
 
     {
@@ -124,9 +122,8 @@ if (_slantRange <= 0) then {
     _slantRange = (_originASL vectorDistance _spiASL) max 1;
 };
 
-private _spiAgl = ASLToAGL _spiASL;
-private _spiWorld = [_spiAgl select 0, _spiAgl select 1, (_spiAgl select 2) max 0];
-private _spiGeo = _spiWorld call armatak_client_fnc_convertClientLocation;
+// Above sea level, as the UAV position (fnc_extractClientPosition).
+private _spiGeo = [_spiASL select 0, _spiASL select 1, _spiASL select 2] call armatak_client_fnc_convertClientLocation;
 
 _drone setVariable ["armatak_uas_spi_asl", _spiASL, false];
 _drone setVariable ["armatak_uas_spi_geo", _spiGeo, false];

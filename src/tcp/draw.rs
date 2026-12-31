@@ -88,3 +88,20 @@ pub fn send_route_cot(
 
     "Sending Route CoT to TCP server"
 }
+
+pub fn send_tactical_cot(
+    ctx: Context,
+    payload: cot::draws::tactical::TacticalGraphicPayload,
+) -> &'static str {
+    let (now, stale) = payload_stale(payload.stale_seconds);
+    match cot::draws::tactical::to_xml(&payload, &now, &stale) {
+        Ok((_, xml)) => {
+            send_payload(ctx, xml);
+            "Sending Tactical Graphic CoT to TCP server"
+        }
+        Err(e) => {
+            log::warn!("Tactical graphic {} not sent: {}", payload.uuid, e);
+            "Tactical graphic not sent (see log)"
+        }
+    }
+}

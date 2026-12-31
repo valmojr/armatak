@@ -39,6 +39,21 @@ preset = "Hemtt"
 workshop = [
   "450814997", # CBA_A3
   "463939057", # ace
+  "3847181204", # Yard
+  "843577117", # RHSUSAF
+  "583496184", # CUP Terrains - Core
+  "623475643", # 3den Enhanced
+  "1779063631", # Zeus Enhanced
+  "2397360831", # USAF Mod - Main
+  "2397376046", # USAF Mod - Utility
+  "3030830594", # 3DMA - Western Dusk
+  "3844340520", # Military Container Dusk
+  "2257686620", # Blastcore Murr Edition
+  "3019928771", # Sa'hatra
+  "520618345",  # Jbad
+  "2982306133", # Arma Realistic Map Assets V2
+  "3336740643", # Milsim Structures
+  "3829213061", # [GTSA] Gachsaran - Iran
 ]
 
 parameters = [

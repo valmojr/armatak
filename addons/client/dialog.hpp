@@ -52,7 +52,7 @@ class armatak_udp_socket_start_dialog {
       w = "0.20625 * safezoneW";
       h = "0.044 * safezoneH";
       colorBackground[]={0,0,0,0.5};
-      tooltip = "Optional shared feed URL. If empty, the UAV 3DEN URL is used first, then a local RTP fallback.";
+      tooltip = "Video URL for UAVs without a 3DEN video URL. An rtsp:// URL on this PC (e.g. rtsp://127.0.0.1:8554/uas1) publishes the connected UAV camera; ATAK gets this PC LAN address.";
     };
     class armatak_gui_module_udp_socket_dialog_lrf_port_edit: RscEdit {
       idc = 16971;

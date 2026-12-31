@@ -5,8 +5,8 @@
 	 * This function is used to convert the position of a unit to the world world location.
 	 *
 	 * Argument:
-	 * 0: in game latitude <NUMBER> is the latitude of the unit.
-	 * 1: in game longitude <NUMBER> is the longitude of the unit.
+	 * 0: in game X coordinate <NUMBER> (west to east).
+	 * 1: in game Y coordinate <NUMBER> (south to north).
 	 * 2: in game altitude <NUMBER> is the altitude of the unit.
 	 * 3: in game bearing <NUMBER> is the bearing of the unit.
 	 *
@@ -118,10 +118,14 @@ switch (toLower worldName) do {
 		_realLocation = _position call armatak_fnc_convert_to_hellanmaa;
 	};
 	default {
-		_warning = format ["<t color='#FF8021'>ARMATAK</t><br/> %1", "Unsupported Map"];
-		[[_warning, 1.5]] call CBA_fnc_notify;
+		_realLocation = _position call armatak_fnc_convert_to_map_area;
 
-		_realLocation = [0, 0, 0];
+		if (_realLocation isEqualTo []) then {
+			_warning = format ["<t color='#FF8021'>ARMATAK</t><br/> %1", "Unsupported Map"];
+			[[_warning, 1.5]] call CBA_fnc_notify;
+
+			_realLocation = [0, 0, 0];
+		};
 	};
 };
 

@@ -15,3 +15,6 @@ if (!isNull _broadcastingUav) then {
 };
 
 player setVariable [QGVAR(broadcastingUav), objNull];
+
+["UAV camera stream stopped"] call FUNC(stopCameraStream);
+GVAR(lanAddress) = "";

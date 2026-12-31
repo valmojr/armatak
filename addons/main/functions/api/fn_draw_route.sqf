@@ -123,7 +123,7 @@ private _nowDate = systemTimeUTC;
 private _now = [_nowDate] call _formatCotTime;
 private _stale = [[_nowDate, _staleSeconds max 60] call _addSecondsUtc] call _formatCotTime;
 
-private _links = "";
+private _linkStrings = [];
 private _routeWaypoints = [];
 private _lastIndex = (count _pointStrings) - 1;
 private _checkpointNumber = 1;
@@ -146,7 +146,7 @@ private _checkpointIntervalSafe = _checkpointInterval max 1;
 	};
 
 	private _linkType = ["b-m-p-w", "b-m-p-c"] select (_pointCallsign isEqualTo "");
-	_links = _links + format [
+	_linkStrings pushBack format [
 		"<link uid=""%1"" callsign=""%2"" type=""%3"" point=""%4"" remarks="""" relation=""c""/>",
 		_linkUuid,
 		_pointCallsign,
@@ -158,6 +158,8 @@ private _checkpointIntervalSafe = _checkpointInterval max 1;
 		_routeWaypoints pushBack [_linkUuid, _pointCallsign, _x];
 	};
 } forEach _pointStrings;
+
+private _links = _linkStrings joinString "";
 
 private _xml = format [
 	"<?xml version=""1.0"" encoding=""UTF-8"" ?><event version=""2.0"" uid=""%1"" type=""b-m-r"" time=""%2"" start=""%2"" stale=""%3"" how=""h-e"" access=""Undefined""><point lat=""0.0"" lon=""0.0"" hae=""9999999.0"" ce=""9999999.0"" le=""9999999.0""/><detail>%4<link_attr planningmethod=""%5"" color=""%6"" method=""%7"" prefix=""CP"" style=""0"" type=""Vehicle"" stroke=""%8"" direction=""%5"" routetype=""%9"" order=""Ascending Check Points""/><creator uid=""ARMATAK"" callsign=""ArmaTAK"" time=""%2"" type=""a-f-G-U-C""/><strokeColor value=""%6""/><strokeWeight value=""%8""/><strokeStyle value=""solid""/><labels_on value=""false""/><__routeinfo><__navcues/></__routeinfo><color value=""%6""/><remarks/><contact callsign=""%10""/><archive/><height_unit>1</height_unit></detail></event>",
