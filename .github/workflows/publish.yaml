@@ -41,7 +41,9 @@ jobs:
 
   package:
     needs: [build_extension]
-    runs-on: ubuntu-latest
+    # SteamCMD (32-bit, in Docker) cannot go online on Ubuntu 26.04 (ubuntu-latest).
+    # See https://github.com/steamcmd/docker/issues/93
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
