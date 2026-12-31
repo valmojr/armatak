@@ -11,7 +11,8 @@ jobs:
         os_target:
           - { os: "windows-latest", target: "i686-pc-windows-msvc", artifact: "armatak.dll", name: "armatak.dll" }
           - { os: "windows-latest", target: "x86_64-pc-windows-msvc", artifact: "armatak.dll", name: "armatak_x64.dll" }
-          - { os: "ubuntu-latest", target: "x86_64-unknown-linux-gnu", artifact: "libarmatak.so", name: "armatak.so" }
+          # Pinned: building on Ubuntu 26.04 raises the .so glibc floor (GLIBC_2.39 -> GLIBC_2.43).
+          - { os: "ubuntu-24.04", target: "x86_64-unknown-linux-gnu", artifact: "libarmatak.so", name: "armatak.so" }
     runs-on: ${{ matrix.os_target.os }}
     steps:
       - name: Checkout Repo
@@ -25,7 +26,7 @@ jobs:
           toolchain: stable
           default: true
       - name: Install Dependencies (Linux only)
-        if: matrix.os_target.os == 'ubuntu-latest'
+        if: matrix.os_target.os == 'ubuntu-24.04'
         run: sudo apt-get update && sudo apt-get install -y build-essential
       - name: Cargo Build
         run: cargo build --release --target ${{ matrix.os_target.target }}
@@ -41,7 +42,9 @@ jobs:
 
   package:
     needs: [build_extension]
-    runs-on: ubuntu-latest
+    # SteamCMD (32-bit, in Docker) cannot go online on Ubuntu 26.04 (ubuntu-latest).
+    # See https://github.com/steamcmd/docker/issues/93
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
